@@ -3419,6 +3419,9 @@ static void bench_tick(void)
 #if defined(__ANDROID__) || defined(ANDROID)
 /* When nv2a_get_framebuffer_surface() last gave a texture. */
 static int64_t s_gpu_frame_ms;
+/* Overlay video is playing with no GPU frames (gl_render_frame): the render
+ * loop wakes every panel refresh instead of every 50 ms. */
+static bool s_overlay_video;
 
 /*
  * The scanout buffer from VRAM as a texture, for programs that draw with the
@@ -3471,6 +3474,8 @@ static GLuint scanout_texture(void)
             out[3] = 255;
         }
     }
+    /* Video players show their frames through the overlay. */
+    nv2a_pvideo_composite((uint8_t *)s_buf, w, h);
     if (!s_tex) {
         glGenTextures(1, &s_tex);
         glBindTexture(GL_TEXTURE_2D, s_tex);
@@ -3548,9 +3553,17 @@ static void gl_render_frame(struct xemu_console *scon)
 #endif
 
 #if defined(__ANDROID__) || defined(ANDROID)
+    /* The overlay is playing video over a frame no GPU surface backs (the
+     * scanout fallback below is showing): refresh it every frame, without
+     * the PGRAPH sync -- it reads VRAM directly.  The sync still runs every
+     * 100 ms, to notice when the GPU draws again. */
+    bool scanout_fast = false;
     if (s_last_tex == 0) {
         int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
-        if (now - s_last_miss_ms < 100) {
+        if (now - s_last_miss_ms < 100 && now - s_gpu_frame_ms >= 500 &&
+            nv2a_pvideo_active()) {
+            scanout_fast = true;
+        } else if (now - s_last_miss_ms < 100) {
             /* Too soon since last miss — skip this call to avoid pfifo.lock
              * contention.  framebuffer_in_use was never set, so no release
              * needed; just clear the reentrance guard and return. */
@@ -3592,6 +3605,27 @@ static void gl_render_frame(struct xemu_console *scon)
     }
     bool new_frame = s_flipping ? cur_flips != s_last_synced_flips
                                 : cur_frame_time != s_last_synced_frame_time;
+    /*
+     * Video through the overlay (PVIDEO: Bink movies, KOTOR's intro) changes
+     * the picture without a new GPU frame or flip, so nothing above calls it
+     * new and the last frame is shown throughout.  While the overlay is on
+     * and the game has neither flipped nor finished a frame for 100 ms,
+     * composite every iteration; the display pass draws the overlay.
+     */
+    {
+        static int s_ft_seen = -1;
+        static int64_t s_ft_seen_ms;
+        int64_t nowms = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+        if (cur_frame_time != s_ft_seen) {
+            s_ft_seen = cur_frame_time;
+            s_ft_seen_ms = nowms;
+        }
+        s_overlay_video = nowms - MAX(s_ft_seen_ms, s_flip_seen_ms) >= 100 &&
+                          nv2a_pvideo_active();
+        if (s_overlay_video) {
+            new_frame = true;
+        }
+    }
     if (s_last_tex != 0 && !new_frame) {
         tex = s_last_tex;
         s_fp.reused++;
@@ -3605,6 +3639,8 @@ static void gl_render_frame(struct xemu_console *scon)
              */
             goto skip_render;
         }
+    } else if (scanout_fast) {
+        tex = 0;
     } else {
         {
             int64_t sync_t0 = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
@@ -4816,7 +4852,7 @@ int xemu_core_main(int argc, char **argv)
         if (present_per_frame()) {
             /* Until the guest completes a frame; the timeout keeps the loop
              * turning while there is none (boot, pause, a hung guest). */
-            qemu_sem_timedwait(&s_frame_ready_sem, 50);
+            qemu_sem_timedwait(&s_frame_ready_sem, s_overlay_video ? 16 : 50);
             while (qemu_sem_timedwait(&s_frame_ready_sem, 0) == 0) {
                 /* collapse a backlog: present the newest frame once */
             }

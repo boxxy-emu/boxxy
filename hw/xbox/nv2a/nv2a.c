@@ -21,6 +21,7 @@
 
 #include "hw/xbox/nv2a/nv2a_int.h"
 #include "qemu/main-loop.h"
+#include <math.h>
 #if defined(__ANDROID__) || defined(ANDROID)
 #include <android/log.h>
 #include <sys/system_properties.h>
@@ -235,6 +236,102 @@ const uint8_t *nv2a_get_scanout(int *width, int *height, int *bpp, int *pitch)
         return NULL;
     }
     return d->vram_ptr + d->pcrtc.start;
+}
+
+/* The video overlay (PVIDEO) is showing a buffer. */
+bool nv2a_pvideo_active(void)
+{
+    NV2AState *d = g_nv2a;
+
+    return d && (d->pvideo.regs[NV_PVIDEO_BUFFER] & NV_PVIDEO_BUFFER_0_USE) &&
+           d->pvideo.regs[NV_PVIDEO_SIZE_IN] != 0xFFFFFFFF;
+}
+
+static float pvideo_scale(uint32_t din_dout, unsigned int out_size)
+{
+    float in;
+
+    if (din_dout == NV_PVIDEO_DIN_DOUT_UNITY || out_size == 0) {
+        return 1.0f;
+    }
+    in = floorf((float)din_dout * (out_size - 1) / (1 << 20) + 0.5f);
+    return (in + 1.0f) / out_size;
+}
+
+/*
+ * Draw the video overlay over a scanout image from nv2a_get_scanout()
+ * converted to RGBA8, bottom row first.  Video players (Bink, the movies at
+ * the start of KOTOR) show their frames this way while the GPU draws nothing,
+ * so the GPU display path, which composites the overlay, never runs.  Same
+ * state and YUY2 conversion as pgraph/vk/display.c; nearest sampling.
+ */
+void nv2a_pvideo_composite(uint8_t *rgba, int w, int h)
+{
+    NV2AState *d = g_nv2a;
+    uint32_t *regs;
+
+    if (!nv2a_pvideo_active()) {
+        return;
+    }
+    regs = d->pvideo.regs;
+    if (GET_MASK(regs[NV_PVIDEO_FORMAT], NV_PVIDEO_FORMAT_COLOR) !=
+        NV_PVIDEO_FORMAT_COLOR_LE_CR8YB8CB8YA8) {
+        return;
+    }
+    uint32_t base = regs[NV_PVIDEO_BASE], limit = regs[NV_PVIDEO_LIMIT];
+    uint32_t offset = regs[NV_PVIDEO_OFFSET];
+    uint32_t pitch = GET_MASK(regs[NV_PVIDEO_FORMAT], NV_PVIDEO_FORMAT_PITCH);
+    int in_w = GET_MASK(regs[NV_PVIDEO_SIZE_IN], NV_PVIDEO_SIZE_IN_WIDTH);
+    int in_h = GET_MASK(regs[NV_PVIDEO_SIZE_IN], NV_PVIDEO_SIZE_IN_HEIGHT);
+    int out_w = GET_MASK(regs[NV_PVIDEO_SIZE_OUT], NV_PVIDEO_SIZE_OUT_WIDTH);
+    int out_h = GET_MASK(regs[NV_PVIDEO_SIZE_OUT], NV_PVIDEO_SIZE_OUT_HEIGHT);
+    int out_x = GET_MASK(regs[NV_PVIDEO_POINT_OUT], NV_PVIDEO_POINT_OUT_X);
+    int out_y = GET_MASK(regs[NV_PVIDEO_POINT_OUT], NV_PVIDEO_POINT_OUT_Y);
+    float in_s = GET_MASK(regs[NV_PVIDEO_POINT_IN], NV_PVIDEO_POINT_IN_S) / 16.f;
+    float in_t = GET_MASK(regs[NV_PVIDEO_POINT_IN], NV_PVIDEO_POINT_IN_T) / 8.f;
+    float sx = pvideo_scale(regs[NV_PVIDEO_DS_DX], out_w);
+    float sy = pvideo_scale(regs[NV_PVIDEO_DT_DY], out_h);
+    bool key_on = GET_MASK(regs[NV_PVIDEO_FORMAT], NV_PVIDEO_FORMAT_DISPLAY);
+    uint32_t key = regs[NV_PVIDEO_COLOR_KEY] & 0xFFFFFF;
+
+    /* A larger input than output is cropped, not scaled (see vk/display.c). */
+    if (in_w > out_w) {
+        in_w = floorf(out_w * sx + 0.5f);
+    }
+    if (in_h > out_h) {
+        in_h = floorf(out_h * sy + 0.5f);
+    }
+    in_w &= ~1;                    /* YUY2 pairs */
+    if (in_w <= 0 || in_h <= 0 || out_w <= 0 || out_h <= 0 ||
+        pitch < (uint32_t)in_w * 2 ||
+        (uint64_t)offset + (uint64_t)pitch * in_h > limit ||
+        (uint64_t)base + offset + (uint64_t)pitch * in_h >
+            memory_region_size(d->vram)) {
+        return;
+    }
+    const uint8_t *src = d->vram_ptr + base + offset;
+
+    for (int oy = MAX(out_y, 0); oy < MIN(out_y + out_h, h); oy++) {
+        int t = (int)(in_t + (oy - out_y) * sy);
+        const uint8_t *line = src + (size_t)pitch * MIN(MAX(t, 0), in_h - 1);
+        uint8_t *px = rgba + ((size_t)(h - 1 - oy) * w + MAX(out_x, 0)) * 4;
+
+        for (int ox = MAX(out_x, 0); ox < MIN(out_x + out_w, w); ox++, px += 4) {
+            int si = MIN(MAX((int)(in_s + (ox - out_x) * sx), 0), in_w - 1);
+            int c, cb, cr;
+
+            if (key_on && (uint32_t)(px[0] << 16 | px[1] << 8 | px[2]) != key) {
+                continue;
+            }
+            /* LE_CR8YB8CB8YA8: Y0 Cb Y1 Cr per pixel pair. */
+            c = line[si * 2] - 16;
+            cb = line[(si & ~1) * 2 + 1] - 128;
+            cr = line[(si & ~1) * 2 + 3] - 128;
+            px[0] = MIN(MAX((298 * c + 409 * cr + 128) >> 8, 0), 255);
+            px[1] = MIN(MAX((298 * c - 100 * cb - 208 * cr + 128) >> 8, 0), 255);
+            px[2] = MIN(MAX((298 * c + 516 * cb + 128) >> 8, 0), 255);
+        }
+    }
 }
 #endif
 

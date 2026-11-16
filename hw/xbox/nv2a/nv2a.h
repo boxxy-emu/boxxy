@@ -32,6 +32,8 @@ const uint8_t *nv2a_get_dac_palette(void);
 int nv2a_get_screen_off(void);
 #if defined(__ANDROID__) || defined(ANDROID)
 const uint8_t *nv2a_get_scanout(int *width, int *height, int *bpp, int *pitch);
+bool nv2a_pvideo_active(void);
+void nv2a_pvideo_composite(uint8_t *rgba, int w, int h);
 #endif
 
 #endif
