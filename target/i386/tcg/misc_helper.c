@@ -198,6 +198,144 @@ unsigned long long xemu_stall_iters_elided, xemu_stall_ns_waited;
 
 #define STALL_ITERS_PER_MS 366667          /* 733.33 MHz / 2 cycles, per ms */
 
+/*
+ * debug.xemu.ktrap=1: entry to a kernel export (HalReturnToFirmware,
+ * KeBugCheck, KeBugCheckEx; see translate.c) logs the guest's registers,
+ * arguments, stack and EBP chain -- who asked for a reboot or crashed.
+ */
+void helper_xemu_ktrap(CPUX86State *env, uint32_t ordinal)
+{
+#if defined(__ANDROID__) || defined(ANDROID)
+    CPUState *cs = env_cpu(env);
+    uint32_t esp = env->regs[R_ESP], ebp = env->regs[R_EBP];
+    uint32_t w[32];
+    int i;
+
+    memset(w, 0xee, sizeof(w));
+    cpu_memory_rw_debug(cs, esp, (uint8_t *)w, sizeof(w), 0);
+    fprintf(stderr, "ktrap: kernel export %u at eip %08x | ret %08x args "
+            "%08x %08x %08x %08x %08x\n", ordinal, (uint32_t)env->eip,
+            w[0], w[1], w[2], w[3], w[4], w[5]);
+    fprintf(stderr, "ktrap:   eax=%08x ecx=%08x edx=%08x ebx=%08x esp=%08x "
+            "ebp=%08x esi=%08x edi=%08x\n", env->regs[R_EAX],
+            env->regs[R_ECX], env->regs[R_EDX], env->regs[R_EBX], esp, ebp,
+            env->regs[R_ESI], env->regs[R_EDI]);
+    for (i = 0; i < 32; i += 8) {
+        fprintf(stderr, "ktrap:   stk %08x: %08x %08x %08x %08x %08x %08x "
+                "%08x %08x\n", esp + i * 4, w[i], w[i + 1], w[i + 2],
+                w[i + 3], w[i + 4], w[i + 5], w[i + 6], w[i + 7]);
+    }
+    {
+        /* The launch data page (export 164 holds its address): what a
+         * quick reboot is about to launch.  Printable bytes as text. */
+        extern uint32_t g_xemu_ktrap_ldp;
+        uint32_t page = 0;
+        uint8_t b[0x400];
+        char line[80];
+        int j;
+
+        if (g_xemu_ktrap_ldp &&
+            !cpu_memory_rw_debug(cs, g_xemu_ktrap_ldp, (uint8_t *)&page, 4, 0)
+            && page >= 0x80000000u &&
+            !cpu_memory_rw_debug(cs, page, b, sizeof(b), 0)) {
+            for (i = 0; i < (int)sizeof(b); i += 64) {
+                bool any = false;
+                for (j = 0; j < 64; j++) {
+                    line[j] = b[i + j] >= 0x20 && b[i + j] < 0x7f ? b[i + j] : '.';
+                    any |= b[i + j] != 0;
+                }
+                line[64] = 0;
+                if (any || (i >= 0x200 && i < 0x280)) {
+                    fprintf(stderr, "ktrap:   ldp %08x+%03x %08x %08x | %s\n",
+                            page, i, *(uint32_t *)&b[i], *(uint32_t *)&b[i + 4],
+                            line);
+                }
+            }
+        }
+    }
+    {
+        /* ktrap=1 also dumps 0x80 bytes of code before each return address
+         * on the EBP chain, for offline disassembly. */
+        uint32_t e = ebp, rets[6] = { w[0] };
+        int n = 1, k;
+        uint8_t c[0x80];
+
+        while (n < 6 && e) {
+            uint32_t fr[2] = { 0, 0 };
+            if (cpu_memory_rw_debug(cs, e, (uint8_t *)fr, sizeof(fr), 0)) {
+                break;
+            }
+            rets[n++] = fr[1];
+            if (fr[0] <= e) {
+                break;
+            }
+            e = fr[0];
+        }
+        for (k = 0; k < n; k++) {
+            if (cpu_memory_rw_debug(cs, rets[k] - 0x80, c, sizeof(c), 0)) {
+                continue;
+            }
+            for (i = 0; i < 0x80; i += 32) {
+                char hx[32 * 2 + 1];
+                int j;
+                for (j = 0; j < 32; j++) {
+                    snprintf(hx + j * 2, 3, "%02x", c[i + j]);
+                }
+                fprintf(stderr, "ktrap:   code %08x %s\n", rets[k] - 0x80 + i,
+                        hx);
+            }
+        }
+    }
+    {
+        /* debug.xemu.ktrap_mem="va,len;va,len": hex dumps of guest memory */
+        char v[PROP_VALUE_MAX] = { 0 };
+        char *p = v;
+
+        __system_property_get("debug.xemu.ktrap_mem", v);
+        while (*p) {
+            uint32_t va = strtoul(p, &p, 0), len = 0, off;
+            uint8_t c[32];
+            if (*p == ',') {
+                len = strtoul(p + 1, &p, 0);
+            }
+            for (off = 0; off < len && off < 0x2000; off += 32) {
+                char hx[65];
+                int j;
+                if (cpu_memory_rw_debug(cs, va + off, c, 32, 0)) {
+                    break;
+                }
+                for (j = 0; j < 32; j++) {
+                    snprintf(hx + j * 2, 3, "%02x", c[j]);
+                }
+                fprintf(stderr, "ktrap:   mem %08x %s\n", va + off, hx);
+                g_usleep(500);
+            }
+            if (*p == ';') {
+                p++;
+            } else {
+                break;
+            }
+        }
+    }
+    for (i = 0; i < 16 && ebp; i++) {
+        uint32_t fr[2] = { 0, 0 };
+
+        if (cpu_memory_rw_debug(cs, ebp, (uint8_t *)fr, sizeof(fr), 0)) {
+            break;
+        }
+        fprintf(stderr, "ktrap:   frame %2d ebp %08x ret %08x\n", i, ebp,
+                fr[1]);
+        if (fr[0] <= ebp) {
+            break;
+        }
+        ebp = fr[0];
+    }
+#else
+    (void)env;
+    (void)ordinal;
+#endif
+}
+
 void helper_xemu_stall(CPUX86State *env)
 {
     uint32_t n = env->regs[R_EAX];

@@ -62,6 +62,7 @@ int g_x86_ras;                          /* debug.xemu.ras=1 enables */
  * Safe to flip at runtime: both paths keep guest FP state in env->fpregs in
  * the same format, and the flush means no half-translated block survives.
  */
+uint32_t g_xemu_ktrap_ldp;  /* LaunchDataPage export, for ktrap */
 int g_cc_inline = 1;        /* debug.xemu.cc_inline=0 disables */
 int g_cc_logic = 1;         /* debug.xemu.cc_logic=0 disables the
                              * statically-known logic path */
@@ -5532,6 +5533,131 @@ static void i386_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
                             (unsigned long)pc);
                 }
                 gen_helper_xemu_stall(tcg_env);
+            }
+        }
+    }
+
+    /* Disc authentication: titles marked DVD-only with security flag 0
+     * (KOTOR) check the drive's security page and the disc's signed security
+     * sector at startup, neither of which a disc image has, and return to the
+     * dashboard.  As modded consoles do, mark the loaded title's certificate
+     * as not needing it (allowed media + hard disk, flag cleared).  Checked
+     * at the start of each block of title code translated (a few guest
+     * memory reads per block, nothing at run time).  debug.xemu.disc_auth=0
+     * leaves certificates alone. */
+    {
+        static int mode = -1;
+        target_ulong pc = dc->base.pc_next;
+
+        if (mode < 0) {
+            char v[PROP_VALUE_MAX] = { 0 };
+            mode = !(__system_property_get("debug.xemu.disc_auth", v) > 0 &&
+                     v[0] == '0');
+        }
+        if (mode && dc->base.num_insns == 1 &&
+            pc >= 0x10000 && pc < 0x80000000u) {
+            uint32_t magic = 0, cert = 0, size = 0, media = 0, sec = 0;
+
+            if (!cpu_memory_rw_debug(cpu, 0x10000, (uint8_t *)&magic, 4, 0) &&
+                magic == 0x48454258 /* "XBEH" */ &&
+                !cpu_memory_rw_debug(cpu, 0x10118, (uint8_t *)&cert, 4, 0) &&
+                cert >= 0x10000 && cert < 0x80000000u &&
+                !cpu_memory_rw_debug(cpu, cert, (uint8_t *)&size, 4, 0) &&
+                !cpu_memory_rw_debug(cpu, cert + 0x9c, (uint8_t *)&media, 4, 0)) {
+                if (size > 0x1d8) {
+                    cpu_memory_rw_debug(cpu, cert + 0x1d8, (uint8_t *)&sec, 4, 0);
+                }
+                if ((media & 0xffffff) == 2 || (sec & 1)) {
+                    uint32_t tid = 0;
+                    media |= 1;                 /* XBEIMAGE_MEDIA_TYPE_HARD_DISK */
+                    cpu_memory_rw_debug(cpu, cert + 0x9c, (uint8_t *)&media, 4, 1);
+                    if (sec & 1) {
+                        sec &= ~1u;
+                        cpu_memory_rw_debug(cpu, cert + 0x1d8, (uint8_t *)&sec, 4, 1);
+                    }
+                    cpu_memory_rw_debug(cpu, cert + 8, (uint8_t *)&tid, 4, 0);
+                    fprintf(stderr, "disc auth: title %08x marked as not needing "
+                            "disc authentication (media %#x, security %#x)\n",
+                            tid, media, sec);
+                }
+            }
+        }
+    }
+
+    /* debug.xemu.ktrap=1: log entry to the kernel's reboot and crash
+     * exports (helper_xemu_ktrap).  Their addresses come from the kernel's
+     * export table, read once the kernel is running. */
+    {
+        static int ktrap_state;          /* 0 unread, 1 on, -1 off */
+        static const uint32_t ords[] = { 49, 95, 96 };
+        static uint32_t addr[3];
+        target_ulong pc = dc->base.pc_next;
+
+        if (ktrap_state == 0 && pc >= 0x80010000 && pc < 0x80100000) {
+            char v[PROP_VALUE_MAX] = { 0 };
+            uint32_t base = 0x80010000, lfanew = 0, ed = 0, hdr[8];
+            int i;
+
+            ktrap_state = -1;
+            if (__system_property_get("debug.xemu.ktrap", v) > 0 &&
+                v[0] == '1' &&
+                !cpu_memory_rw_debug(cpu, base + 0x3c, (uint8_t *)&lfanew,
+                                     4, 0) &&
+                !cpu_memory_rw_debug(cpu, base + lfanew + 0x78,
+                                     (uint8_t *)&ed, 4, 0) &&
+                !cpu_memory_rw_debug(cpu, base + ed, (uint8_t *)hdr,
+                                     sizeof(hdr), 0)) {
+                for (i = 0; i < 3; i++) {
+                    uint32_t rva = 0;
+                    cpu_memory_rw_debug(cpu, base + hdr[7] +
+                                        (ords[i] - hdr[4]) * 4,
+                                        (uint8_t *)&rva, 4, 0);
+                    addr[i] = rva ? base + rva : 0;
+                }
+                {
+                    extern uint32_t g_xemu_ktrap_ldp;
+                    uint32_t rva = 0;
+                    cpu_memory_rw_debug(cpu, base + hdr[7] + (164 - hdr[4]) * 4,
+                                        (uint8_t *)&rva, 4, 0);
+                    g_xemu_ktrap_ldp = rva ? base + rva : 0;
+                }
+                ktrap_state = 1;
+                fprintf(stderr, "ktrap: on | HalReturnToFirmware %08x "
+                        "KeBugCheck %08x KeBugCheckEx %08x\n",
+                        addr[0], addr[1], addr[2]);
+            }
+        }
+        if (ktrap_state == 1) {
+            /* debug.xemu.ktrap_pc="pc,pc,...": any guest instruction too
+             * (logged as export 1000 + its index). */
+            static uint32_t upc[8];
+            static int nupc = -1;
+            int i;
+
+            if (nupc < 0) {
+                char v[PROP_VALUE_MAX] = { 0 };
+                char *p = v;
+                nupc = 0;
+                __system_property_get("debug.xemu.ktrap_pc", v);
+                while (*p && nupc < 8) {
+                    upc[nupc++] = strtoul(p, &p, 0);
+                    if (*p != ',') {
+                        break;
+                    }
+                    p++;
+                }
+            }
+            for (i = 0; i < 3; i++) {
+                if (addr[i] && pc == addr[i]) {
+                    gen_update_eip_cur(dc);
+                    gen_helper_xemu_ktrap(tcg_env, tcg_constant_i32(ords[i]));
+                }
+            }
+            for (i = 0; i < nupc; i++) {
+                if (upc[i] && pc == upc[i]) {
+                    gen_update_eip_cur(dc);
+                    gen_helper_xemu_ktrap(tcg_env, tcg_constant_i32(1000 + i));
+                }
             }
         }
     }

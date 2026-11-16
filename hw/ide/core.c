@@ -2205,6 +2205,30 @@ void ide_bus_exec_cmd(IDEBus *bus, uint32_t val)
 
     s = ide_bus_active_if(bus);
     trace_ide_bus_exec_cmd(bus, s, val);
+#if defined(__ANDROID__) || defined(ANDROID)
+    {
+        /* debug.xemu.ide_log=1: every command as issued, so one that never
+         * completes (no IRQ, so no ide-cmd line) still shows.  The property
+         * is re-read every 256 commands. */
+        static int issue_log = -1;
+        static unsigned n_issue;
+        if (issue_log < 0 || (++n_issue & 255) == 0) {
+            char v[PROP_VALUE_MAX] = { 0 };
+            issue_log = __system_property_get("debug.xemu.ide_log", v) > 0 &&
+                        v[0] == '1';
+        }
+        if (issue_log) {
+            __android_log_print(ANDROID_LOG_INFO, "xemu-ide",
+                "ide-issue: 0x%02x unit %d %s status 0x%02x feature 0x%02x "
+                "nsector %u%s", val, bus->unit,
+                s->drive_kind == IDE_CD ? "cd" : "hd", s->status, s->feature,
+                (unsigned)s->nsector,
+                (s != bus->ifs && !s->blk) ? " (no device)" :
+                (s->status & (BUSY_STAT | DRQ_STAT)) ? " (busy: dropped)" :
+                !ide_cmd_permitted(s, val) ? " (not permitted)" : "");
+        }
+    }
+#endif
 
     /* ignore commands to non existent slave */
     if (s != bus->ifs && !s->blk) {
