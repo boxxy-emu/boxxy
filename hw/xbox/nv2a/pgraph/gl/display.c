@@ -455,6 +455,7 @@ void pgraph_gl_sync(NV2AState *d)
     }
 #endif
     if (surface == NULL || !surface->color || !surface->width || !surface->height) {
+        qatomic_set(&d->pgraph.sync_pending, false);
         qemu_event_set(&d->pgraph.sync_complete);
         return;
     }
