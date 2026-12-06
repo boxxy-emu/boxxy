@@ -189,6 +189,11 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
 
     // Triggers InputRecorder playback from `adb shell am broadcast` for automated
     // performance testing — see InputRecorder.kt.
+    /* The adb automation receiver below is registered only on debuggable builds. */
+    private val debugReceiverEnabled by lazy {
+        (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+    }
+
     private val playbackReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
@@ -853,8 +858,10 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         // Exported (not RECEIVER_NOT_EXPORTED) so `adb shell am broadcast` (uid=shell)
         // can reach it — shell is NOT exempt from the exported-receiver check on this
         // Android version, confirmed via BroadcastQueue "Exported Denial" in logcat.
-        // Debug/automation-only feature; acceptable on a personal test device.
-        ContextCompat.registerReceiver(
+        // Exported also means any installed app could send these (load a slot, replay
+        // input, save or delete test snapshots), so it exists only on debuggable builds:
+        // local test builds keep the adb automation, published releases don't have it.
+        if (debugReceiverEnabled) ContextCompat.registerReceiver(
             this, playbackReceiver,
             IntentFilter().apply {
                 addAction(InputRecorder.ACTION_PLAY)
@@ -886,7 +893,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         fpsHandler.removeCallbacks(shaderBadgeRunnable)
         fpsHandler.removeCallbacks(benchWatchRunnable)
         rumbleHandler.removeCallbacks(rumbleRunnable)
-        unregisterReceiver(playbackReceiver)
+        if (debugReceiverEnabled) unregisterReceiver(playbackReceiver)
         vibrator.cancel()
         NativeInterface.pauseEmulation()  // idempotent: safe even if already user-paused
         syncWidescreenSetting()
