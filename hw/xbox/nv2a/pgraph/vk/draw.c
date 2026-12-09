@@ -1429,10 +1429,21 @@ static bool create_pipeline(PGRAPHState *pg)
             pgraph_blend_equation_vk_map[equation];
     }
 
+    VkBool32 logic_op_enable = VK_FALSE;
+    VkLogicOp logic_op = VK_LOGIC_OP_COPY;
+    if (r->color_binding &&
+        (pgraph_reg_r(pg, NV_PGRAPH_BLEND) & NV_PGRAPH_BLEND_LOGICOP_ENABLE)) {
+        uint32_t nv_logic_op = GET_MASK(pgraph_reg_r(pg, NV_PGRAPH_BLEND),
+                                        NV_PGRAPH_BLEND_LOGICOP);
+        assert(nv_logic_op < ARRAY_SIZE(pgraph_blend_logicop_vk_map));
+        logic_op_enable = VK_TRUE;
+        logic_op = pgraph_blend_logicop_vk_map[nv_logic_op];
+    }
+
     VkPipelineColorBlendStateCreateInfo color_blending = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-        .logicOpEnable = VK_FALSE,
-        .logicOp = VK_LOGIC_OP_COPY,
+        .logicOpEnable = logic_op_enable,
+        .logicOp = logic_op,
         .attachmentCount = r->color_binding ? 1 : 0,
         .pAttachments = r->color_binding ? &color_blend_attachment : NULL,
     };
