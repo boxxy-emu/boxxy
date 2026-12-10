@@ -13,6 +13,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -36,7 +38,13 @@ import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
@@ -129,6 +137,8 @@ class BottomPanelState {
     val sleep = mutableStateOf(Sleep.AWAKE)
     /** True while controller input drives this panel instead of the game. */
     val controllerHere = mutableStateOf(false)
+    /** The "Switch screen" hotkey as button names, e.g. ["Select", "Start"]; empty when unset. */
+    val switchKeys = mutableStateOf<List<String>>(emptyList())
     /** Controller highlight, an index into the current screen's tiles. */
     val focus = mutableIntStateOf(0)
     val paused = mutableStateOf(false)
@@ -334,11 +344,16 @@ private fun BottomPanel(state: BottomPanelState, actions: BottomPanelActions) {
     }
 
     val dim = state.sleep.value == BottomPanelState.Sleep.DIM
-    Surface(color = scheme.background, modifier = Modifier.fillMaxSize()) {
+    val here = state.controllerHere.value
+    Surface(
+        color = scheme.background,
+        /* While the controller drives the panel, a frame round the whole screen says so. */
+        border = if (here) BorderStroke(2.dp, scheme.primary) else null,
+        modifier = Modifier.fillMaxSize(),
+    ) {
         Column(modifier = Modifier
             .alpha(if (dim) 0.5f else 1f)
             .padding(horizontal = 20.dp, vertical = 12.dp)) {
-            ControllerBanner(state, actions)
             if (state.xboxLive.value.isNotEmpty()) {
                 XboxLiveLine(state.xboxLive.value)
             }
@@ -389,13 +404,11 @@ private fun BottomPanel(state: BottomPanelState, actions: BottomPanelActions) {
                 }
             }
 
-            Text(
-                state.status.value ?: " ",
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (state.statusIsError.value) scheme.error else scheme.onBackground,
-            )
-            /* The Performance tab shows all of it; elsewhere, the summary. */
-            if (pager.currentPage != BottomPanelState.Tab.PERF.ordinal) {
+            StatusLine(state)
+            if (here) {
+                ControllerHints(state)
+            } else if (pager.currentPage != BottomPanelState.Tab.PERF.ordinal) {
+                /* The Performance tab shows all of it; elsewhere, the summary. */
                 Text(
                     state.stats.value,
                     style = MaterialTheme.typography.labelMedium,
@@ -406,49 +419,74 @@ private fun BottomPanel(state: BottomPanelState, actions: BottomPanelActions) {
     }
 }
 
-/** Where the controller is going, and the switch that moves it. */
+/**
+ * The panel's one-line status ("Loaded slot 3", errors...).  It fades out a few seconds after
+ * it appears -- 3 s, or 5 s for an error -- but stays while an operation is still running
+ * ("Loading slot 3\u2026"), until its result replaces it.
+ */
 @Composable
-private fun ControllerBanner(state: BottomPanelState, actions: BottomPanelActions) {
-    val here = state.controllerHere.value
+private fun StatusLine(state: BottomPanelState) {
     val scheme = MaterialTheme.colorScheme
-    Surface(
-        shape = MaterialTheme.shapes.medium,
-        color = if (here) scheme.primary.copy(alpha = 0.18f)
-                else scheme.surfaceVariant.copy(alpha = 0.35f),
-        border = if (here) BorderStroke(1.dp, scheme.primary) else null,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(start = 16.dp, end = 8.dp, top = 2.dp, bottom = 2.dp),
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    if (here) "Controller: this screen" else "Controller: game",
-                    style = MaterialTheme.typography.titleSmall,
-                )
-                Text(
-                    when {
-                        here               -> "D-pad to move, A to choose, B to go back"
-                        state.paused.value -> "Paused"
-                        else               -> "Playing"
-                    },
-                    style = MaterialTheme.typography.labelMedium,
-                    color = scheme.onSurface.copy(alpha = 0.65f),
-                )
-            }
-            TextButton(onClick = actions::onToggleController) {
-                Text(if (here) "Back to game" else "Use controller here")
+    val text = state.status.value
+    val busy = state.busy.value
+    var shown by remember { mutableStateOf(false) }
+    LaunchedEffect(text, busy) {
+        shown = text != null
+        if (text != null && !busy) {
+            delay(if (state.statusIsError.value) 5000L else 3000L)
+            shown = false
+        }
+    }
+    val alpha by animateFloatAsState(if (shown) 1f else 0f, tween(durationMillis = 400), label = "status")
+    Text(
+        text ?: " ",
+        style = MaterialTheme.typography.bodyMedium,
+        color = if (state.statusIsError.value) scheme.error else scheme.onBackground,
+        modifier = Modifier.alpha(alpha),
+    )
+}
+
+/**
+ * Console-style hints while the controller drives the panel: what A and B do, and the
+ * combination that hands it back (the "Switch screen" hotkey, as configured).
+ */
+@Composable
+private fun ControllerHints(state: BottomPanelState) {
+    val scheme = MaterialTheme.colorScheme
+    val dim = scheme.onBackground.copy(alpha = 0.75f)
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(top = 2.dp)) {
+        KeyChips(listOf("A")); Text(" Choose", style = MaterialTheme.typography.labelMedium, color = dim)
+        Spacer(Modifier.width(16.dp))
+        KeyChips(listOf("B")); Text(" Back", style = MaterialTheme.typography.labelMedium, color = dim)
+        Spacer(Modifier.weight(1f))
+        if (state.switchKeys.value.isNotEmpty()) {
+            KeyChips(state.switchKeys.value)
+            Text(" Back to game", style = MaterialTheme.typography.labelMedium, color = dim)
+        }
+    }
+}
+
+/** Button names drawn as key caps: single letters round, longer names as pills, joined by "+". */
+@Composable
+private fun KeyChips(keys: List<String>) {
+    val scheme = MaterialTheme.colorScheme
+    val ink = scheme.onBackground.copy(alpha = 0.9f)
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        keys.forEachIndexed { i, k ->
+            if (i > 0) Text("+", style = MaterialTheme.typography.labelSmall, color = ink,
+                            modifier = Modifier.padding(horizontal = 3.dp))
+            Surface(
+                shape = if (k.length == 1) CircleShape else RoundedCornerShape(50),
+                color = Color.Transparent,
+                border = BorderStroke(1.dp, ink),
+            ) {
+                Text(k, style = MaterialTheme.typography.labelSmall, color = ink,
+                     modifier = Modifier.padding(horizontal = if (k.length == 1) 6.dp else 7.dp, vertical = 1.dp))
             }
         }
     }
 }
 
-/**
- * Online play (Insignia), in one line: who, and whether it is connected.  Online sessions
- * only; the status is read off the network (xemu_xboxlive.c):
- * "state\taccount\taccounts".
- */
 @Composable
 private fun XboxLiveLine(status: String) {
     val parts = status.split('\t')

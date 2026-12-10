@@ -749,13 +749,31 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
             background = pillDrawable(overlayScrimColor())
             setPadding(12.dp, 6.dp, 12.dp, 6.dp)
             isClickable = true
-            isFocusable = true
+            /* Not focusable: the controller drives the game, not this view.
+             * Focusable, it took focus whenever the window left touch mode
+             * (any controller input) and Android drew its default focus
+             * highlight -- a grey rectangle -- behind the pill.  The menu
+             * hotkey and a tap still open it. */
+            isFocusable = false
             /* With the lower screen in use, the menu opens there instead of
              * over the game. */
             setOnClickListener {
                 if (bottomScreen != null) openPanelMenu() else showMenuPopup(this)
             }
         }
+        controllerPill = TextView(this).apply {
+            text = "Paused \u00b7 controller on the lower screen"
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            background = pillDrawable(overlayScrimColor())
+            setPadding(14.dp, 6.dp, 14.dp, 6.dp)
+            visibility = View.GONE
+        }
+        root.addView(controllerPill, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        ).apply { topMargin = 16.dp })
         root.addView(menuBtn, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -879,6 +897,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
             mainPrefs.getString("overlay_mode", OverlayMode.AUTO.name) ?: OverlayMode.AUTO.name
         )
         mapping.reloadHotkeys()
+        refreshControllerHints()
         applyOverlaySettings()
         applyGraphicsSettings()
         applyAudioSettings()
@@ -905,6 +924,8 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
          * state the player chose rather than the panel's. */
         if (panelState.controllerHere.value) {
             panelState.controllerHere.value = false
+            controllerPill.visibility = View.GONE
+            panelHeld.clear()
             setUserPaused(pausedBeforePanel)
         }
         hideDualScreen()
@@ -1029,9 +1050,16 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
 
     // ── InputManager.InputDeviceListener ─────────────────────────────────────
 
-    override fun onInputDeviceAdded(deviceId: Int) = updateOverlayVisibility()
-    override fun onInputDeviceRemoved(deviceId: Int) = updateOverlayVisibility()
-    override fun onInputDeviceChanged(deviceId: Int) = updateOverlayVisibility()
+    override fun onInputDeviceAdded(deviceId: Int) { updateOverlayVisibility(); refreshControllerHints() }
+    override fun onInputDeviceRemoved(deviceId: Int) { updateOverlayVisibility(); refreshControllerHints() }
+    override fun onInputDeviceChanged(deviceId: Int) { updateOverlayVisibility(); refreshControllerHints() }
+
+    /* A tap on the game's screen brings the controller back to it (the fallback to the
+     * Switch screen hotkey); the tap still reaches whatever it landed on. */
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN && panelState.controllerHere.value) setPanelController(false)
+        return super.dispatchTouchEvent(ev)
+    }
 
     private fun hasPhysicalGamepad(): Boolean {
         return InputDevice.getDeviceIds().any { id ->
@@ -1062,6 +1090,13 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
 
         if (panelState.controllerHere.value && bottomScreen != null) {
             handlePanelKey(event)
+            return true
+        }
+
+        /* Guide/Home: the original Xbox pad had none, so unless the player mapped it to a
+         * button it switches screens, as a console's guide button opens its system menu. */
+        if (event.keyCode == KeyEvent.KEYCODE_BUTTON_MODE && mapping.getXboxButton(event.keyCode) == null) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) switchScreen()
             return true
         }
 
@@ -1262,6 +1297,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
     private val messageVisible = mutableStateOf(false)
     private var messageHide: Runnable? = null
     private lateinit var menuBtn: TextView
+    private lateinit var controllerPill: TextView
     private lateinit var root: FrameLayout
     private var overlayView: View? = null
     private var overlayTransition: MutableTransitionState<Boolean>? = null
@@ -1926,6 +1962,21 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
 
     // ── Hotkey actions ────────────────────────────────────────────────────────
 
+    /**
+     * Move the controller between the game and the lower screen (the "Switch screen"
+     * hotkey, Select + Start by default, and Guide where a pad has one).  Without a lower
+     * screen there is nowhere to switch to, so it opens the in-game menu instead.
+     */
+    private fun switchScreen() {
+        if (bottomScreen != null) setPanelController(!panelState.controllerHere.value)
+        else showMenuPopup(menuBtn)
+    }
+
+    /** What the panel's hint bar shows: the configured Switch Screen combo. */
+    private fun refreshControllerHints() {
+        panelState.switchKeys.value = mapping.hotkeyCaps(ControllerMapping.HotkeyFunction.SWITCH_SCREEN)
+    }
+
     private fun executeHotkeyFunction(fn: ControllerMapping.HotkeyFunction) {
         when (fn) {
             ControllerMapping.HotkeyFunction.QUICK_SAVE    -> executeQuickSave()
@@ -1945,6 +1996,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
                 } else {
                     showMenuPopup(menuBtn)
                 }
+            ControllerMapping.HotkeyFunction.SWITCH_SCREEN -> switchScreen()
             ControllerMapping.HotkeyFunction.CYCLE_OVERLAY -> cycleOverlayMode()
             ControllerMapping.HotkeyFunction.TOGGLE_FPS    -> toggleFpsOverlay()
             ControllerMapping.HotkeyFunction.BENCH_SAVE    -> executeBenchSave()
@@ -2101,7 +2153,9 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         }
         panelHatX = 0f
         panelHatY = 0f
+        panelHeld.clear()
         panelState.controllerHere.value = here
+        controllerPill.visibility = if (here) View.VISIBLE else View.GONE
         notePanelActivity()
     }
 
@@ -2165,8 +2219,19 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
 
     /** Controller navigation while the panel has it.  Raw Android keycodes,
      *  not the Xbox mapping: A confirms and B goes back, as everywhere else. */
+    private val panelHeld = mutableSetOf<Int>()
+
     private fun handlePanelKey(event: KeyEvent) {
+        if (event.action == KeyEvent.ACTION_UP) panelHeld.remove(event.keyCode)
         if (event.action != KeyEvent.ACTION_DOWN) return
+        panelHeld.add(event.keyCode)
+        if (event.repeatCount == 0 &&
+            (event.keyCode == KeyEvent.KEYCODE_BUTTON_MODE ||
+             mapping.matchHotkey(panelHeld) == ControllerMapping.HotkeyFunction.SWITCH_SCREEN)) {
+            panelHeld.clear()
+            setPanelController(false)
+            return
+        }
         when (event.keyCode) {
             KeyEvent.KEYCODE_DPAD_LEFT  -> panelState.moveFocus(-1, 0)
             KeyEvent.KEYCODE_DPAD_RIGHT -> panelState.moveFocus(1, 0)
@@ -2285,6 +2350,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
 
         override fun onPanelTouched(): Boolean {
             val wasAsleep = panelState.sleep.value != BottomPanelState.Sleep.AWAKE
+            if (!panelState.controllerHere.value && hasPhysicalGamepad()) setPanelController(true)
             notePanelActivity()
             return wasAsleep
         }
@@ -2377,6 +2443,11 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
                 if (err == null) {
                     showMessage(if (isSave) "Saved to slot $number" else "Loaded slot $number")
                     root.postDelayed({ panelActions.onBackToHome() }, 400)
+                    /* A load means "play from here": give the controller back
+                     * to the game, which restores the pause state the player
+                     * had before taking it.  Left on the panel, the game
+                     * stayed paused on the frame from before the load. */
+                    if (!isSave && panelState.controllerHere.value) setPanelController(false)
                 } else {
                     panelState.activeSlot.value = null
                     showMessage(err, isError = true)

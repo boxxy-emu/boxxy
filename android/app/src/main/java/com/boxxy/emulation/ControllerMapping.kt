@@ -51,7 +51,6 @@ class ControllerMapping(context: Context) {
             KeyEvent.KEYCODE_BUTTON_THUMBR to XboxButton.RSTICK,
             KeyEvent.KEYCODE_BUTTON_START  to XboxButton.START,
             KeyEvent.KEYCODE_BUTTON_SELECT to XboxButton.BACK,
-            KeyEvent.KEYCODE_BUTTON_MODE   to XboxButton.BACK,
             KeyEvent.KEYCODE_DPAD_UP       to XboxButton.DPAD_UP,
             KeyEvent.KEYCODE_DPAD_DOWN     to XboxButton.DPAD_DOWN,
             KeyEvent.KEYCODE_DPAD_LEFT     to XboxButton.DPAD_LEFT,
@@ -76,6 +75,21 @@ class ControllerMapping(context: Context) {
                 .replace("_", " ")
                 .lowercase()
                 .replaceFirstChar { it.uppercase() }
+
+        /** Short key-cap names for on-screen hints, in a natural reading order. */
+        private val CAPS = linkedMapOf(
+            KeyEvent.KEYCODE_BUTTON_SELECT to "Select", KeyEvent.KEYCODE_BUTTON_START to "Start",
+            KeyEvent.KEYCODE_BUTTON_MODE to "Guide",
+            KeyEvent.KEYCODE_BUTTON_L1 to "L1", KeyEvent.KEYCODE_BUTTON_R1 to "R1",
+            KeyEvent.KEYCODE_BUTTON_L2 to "L2", KeyEvent.KEYCODE_BUTTON_R2 to "R2",
+            KeyEvent.KEYCODE_BUTTON_THUMBL to "L3", KeyEvent.KEYCODE_BUTTON_THUMBR to "R3",
+            KeyEvent.KEYCODE_BUTTON_A to "A", KeyEvent.KEYCODE_BUTTON_B to "B",
+            KeyEvent.KEYCODE_BUTTON_X to "X", KeyEvent.KEYCODE_BUTTON_Y to "Y",
+            KeyEvent.KEYCODE_DPAD_UP to "Up", KeyEvent.KEYCODE_DPAD_DOWN to "Down",
+            KeyEvent.KEYCODE_DPAD_LEFT to "Left", KeyEvent.KEYCODE_DPAD_RIGHT to "Right",
+        )
+        fun capLabel(keycode: Int): String = CAPS[keycode] ?: keycodeLabel(keycode)
+        fun capOrder(keycode: Int): Int = CAPS.keys.indexOf(keycode).let { if (it < 0) 99 else it }
     }
 
     private val buttonMap = DEFAULT_BUTTONS.toMutableMap()
@@ -93,6 +107,8 @@ class ControllerMapping(context: Context) {
         OPEN_MENU("Open Menu"),
         CYCLE_OVERLAY("Cycle Touch Overlay"),
         TOGGLE_FPS("Toggle FPS Overlay"),
+        /** Move the controller between the game and the lower screen (dual-screen devices). */
+        SWITCH_SCREEN("Switch Screen"),
         BENCH_SAVE("Benchmark Save"),
     }
 
@@ -123,6 +139,9 @@ class ControllerMapping(context: Context) {
                else keycodes.sorted().joinToString(" + ") { keycodeLabel(it) }
     }
 
+    fun hotkeyCaps(fn: HotkeyFunction): List<String> =
+        (hotkeyMap[fn] ?: emptySet()).sortedBy { capOrder(it) }.map { capLabel(it) }
+
     fun hotkeyLabelMap(): Map<HotkeyFunction, String> =
         HotkeyFunction.values().associateWith { hotkeyLabel(it) }
 
@@ -144,6 +163,15 @@ class ControllerMapping(context: Context) {
             val raw = prefs.getString("hotkey_${fn.name}", null) ?: return@forEach
             val keycodes = raw.split(",").mapNotNull { it.trim().toIntOrNull() }.toSet()
             if (keycodes.isNotEmpty()) hotkeyMap[fn] = keycodes
+        }
+        if (!prefs.getBoolean("hotkey_defaults_v1", false)   /* Select + Start for Switch Screen, once */) {
+            val chord = setOf(KeyEvent.KEYCODE_BUTTON_SELECT, KeyEvent.KEYCODE_BUTTON_START)
+            if (HotkeyFunction.SWITCH_SCREEN !in hotkeyMap && hotkeyMap.values.none { it == chord }) {
+                hotkeyMap[HotkeyFunction.SWITCH_SCREEN] = chord
+                prefs.edit().putString("hotkey_${HotkeyFunction.SWITCH_SCREEN.name}",
+                                       chord.sorted().joinToString(",")).apply()
+            }
+            prefs.edit().putBoolean("hotkey_defaults_v1", true).apply()
         }
     }
 
