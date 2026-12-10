@@ -390,12 +390,23 @@ static void mcpx_apu_reset_locked(MCPXAPUState *d)
 static void mcpx_apu_reset_hold(Object *obj, ResetType type)
 {
     MCPXAPUState *d = MCPX_APU_DEVICE(obj);
+    /*
+     * Only restart the frame thread if the VM is running.  Loading a snapshot
+     * resets the machine first (SHUTDOWN_CAUSE_SNAPSHOT_LOAD), and a load
+     * while paused leaves the VM stopped: resuming here left the APU mixing
+     * the restored voices with the CPU halted, so the game's looping buffers
+     * played on and on over a frozen frame.  When the VM is stopped, the
+     * vm_state_change handler resumes the thread on the next start.
+     */
+    bool running = runstate_is_running();
 
     bql_unlock();
     qemu_mutex_lock(&d->lock);
     mcpx_apu_wait_for_idle(d);
     mcpx_apu_reset_locked(d);
-    mcpx_apu_resume(d);
+    if (running) {
+        mcpx_apu_resume(d);
+    }
     qemu_mutex_unlock(&d->lock);
     bql_lock();
 }
