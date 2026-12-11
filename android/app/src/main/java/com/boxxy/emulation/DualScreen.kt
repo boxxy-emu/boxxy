@@ -137,8 +137,8 @@ class BottomPanelState {
     val sleep = mutableStateOf(Sleep.AWAKE)
     /** True while controller input drives this panel instead of the game. */
     val controllerHere = mutableStateOf(false)
-    /** The "Switch screen" hotkey as button names, e.g. ["Select", "Start"]; empty when unset. */
-    val switchKeys = mutableStateOf<List<String>>(emptyList())
+    /** The controller focus is on the tab bar (D-pad up from the top row) rather than a tile. */
+    val tabFocus = mutableStateOf(false)
     /** Controller highlight, an index into the current screen's tiles. */
     val focus = mutableIntStateOf(0)
     val paused = mutableStateOf(false)
@@ -446,10 +446,7 @@ private fun StatusLine(state: BottomPanelState) {
     )
 }
 
-/**
- * Console-style hints while the controller drives the panel: what A and B do, and the
- * combination that hands it back (the "Switch screen" hotkey, as configured).
- */
+/** Console-style hints while the controller drives the panel: A, B, and the bumpers for tabs. */
 @Composable
 private fun ControllerHints(state: BottomPanelState) {
     val scheme = MaterialTheme.colorScheme
@@ -458,23 +455,19 @@ private fun ControllerHints(state: BottomPanelState) {
         KeyChips(listOf("A")); Text(" Choose", style = MaterialTheme.typography.labelMedium, color = dim)
         Spacer(Modifier.width(16.dp))
         KeyChips(listOf("B")); Text(" Back", style = MaterialTheme.typography.labelMedium, color = dim)
-        Spacer(Modifier.weight(1f))
-        if (state.switchKeys.value.isNotEmpty()) {
-            KeyChips(state.switchKeys.value)
-            Text(" Back to game", style = MaterialTheme.typography.labelMedium, color = dim)
-        }
+        Spacer(Modifier.width(16.dp))
+        KeyChips(listOf("L1", "R1")); Text(" Tabs", style = MaterialTheme.typography.labelMedium, color = dim)
     }
 }
 
-/** Button names drawn as key caps: single letters round, longer names as pills, joined by "+". */
+/** Button names drawn as key caps: single letters round, longer names as pills, joined by " ". */
 @Composable
 private fun KeyChips(keys: List<String>) {
     val scheme = MaterialTheme.colorScheme
     val ink = scheme.onBackground.copy(alpha = 0.9f)
     Row(verticalAlignment = Alignment.CenterVertically) {
         keys.forEachIndexed { i, k ->
-            if (i > 0) Text("+", style = MaterialTheme.typography.labelSmall, color = ink,
-                            modifier = Modifier.padding(horizontal = 3.dp))
+            if (i > 0) Spacer(Modifier.width(4.dp))
             Surface(
                 shape = if (k.length == 1) CircleShape else RoundedCornerShape(50),
                 color = Color.Transparent,
@@ -611,7 +604,7 @@ private fun CustomizeGrid(state: BottomPanelState, actions: BottomPanelActions) 
 
 /** The highlight is shown only on the screen the controller is actually on. */
 private fun focusFor(state: BottomPanelState, screen: BottomPanelState.Screen): Int =
-    if (state.controllerHere.value && state.screen.value == screen) state.focus.intValue
+    if (state.controllerHere.value && !state.tabFocus.value && state.screen.value == screen) state.focus.intValue
     else -1
 
 @Composable

@@ -76,20 +76,6 @@ class ControllerMapping(context: Context) {
                 .lowercase()
                 .replaceFirstChar { it.uppercase() }
 
-        /** Short key-cap names for on-screen hints, in a natural reading order. */
-        private val CAPS = linkedMapOf(
-            KeyEvent.KEYCODE_BUTTON_SELECT to "Select", KeyEvent.KEYCODE_BUTTON_START to "Start",
-            KeyEvent.KEYCODE_BUTTON_MODE to "Guide",
-            KeyEvent.KEYCODE_BUTTON_L1 to "L1", KeyEvent.KEYCODE_BUTTON_R1 to "R1",
-            KeyEvent.KEYCODE_BUTTON_L2 to "L2", KeyEvent.KEYCODE_BUTTON_R2 to "R2",
-            KeyEvent.KEYCODE_BUTTON_THUMBL to "L3", KeyEvent.KEYCODE_BUTTON_THUMBR to "R3",
-            KeyEvent.KEYCODE_BUTTON_A to "A", KeyEvent.KEYCODE_BUTTON_B to "B",
-            KeyEvent.KEYCODE_BUTTON_X to "X", KeyEvent.KEYCODE_BUTTON_Y to "Y",
-            KeyEvent.KEYCODE_DPAD_UP to "Up", KeyEvent.KEYCODE_DPAD_DOWN to "Down",
-            KeyEvent.KEYCODE_DPAD_LEFT to "Left", KeyEvent.KEYCODE_DPAD_RIGHT to "Right",
-        )
-        fun capLabel(keycode: Int): String = CAPS[keycode] ?: keycodeLabel(keycode)
-        fun capOrder(keycode: Int): Int = CAPS.keys.indexOf(keycode).let { if (it < 0) 99 else it }
     }
 
     private val buttonMap = DEFAULT_BUTTONS.toMutableMap()
@@ -138,9 +124,6 @@ class ControllerMapping(context: Context) {
         return if (keycodes.isNullOrEmpty()) "(not set)"
                else keycodes.sorted().joinToString(" + ") { keycodeLabel(it) }
     }
-
-    fun hotkeyCaps(fn: HotkeyFunction): List<String> =
-        (hotkeyMap[fn] ?: emptySet()).sortedBy { capOrder(it) }.map { capLabel(it) }
 
     fun hotkeyLabelMap(): Map<HotkeyFunction, String> =
         HotkeyFunction.values().associateWith { hotkeyLabel(it) }

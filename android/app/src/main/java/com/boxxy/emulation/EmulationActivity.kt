@@ -897,7 +897,6 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
             mainPrefs.getString("overlay_mode", OverlayMode.AUTO.name) ?: OverlayMode.AUTO.name
         )
         mapping.reloadHotkeys()
-        refreshControllerHints()
         applyOverlaySettings()
         applyGraphicsSettings()
         applyAudioSettings()
@@ -1050,9 +1049,9 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
 
     // ── InputManager.InputDeviceListener ─────────────────────────────────────
 
-    override fun onInputDeviceAdded(deviceId: Int) { updateOverlayVisibility(); refreshControllerHints() }
-    override fun onInputDeviceRemoved(deviceId: Int) { updateOverlayVisibility(); refreshControllerHints() }
-    override fun onInputDeviceChanged(deviceId: Int) { updateOverlayVisibility(); refreshControllerHints() }
+    override fun onInputDeviceAdded(deviceId: Int) = updateOverlayVisibility()
+    override fun onInputDeviceRemoved(deviceId: Int) = updateOverlayVisibility()
+    override fun onInputDeviceChanged(deviceId: Int) = updateOverlayVisibility()
 
     /* A tap on the game's screen brings the controller back to it (the fallback to the
      * Switch screen hotkey); the tap still reaches whatever it landed on. */
@@ -1972,11 +1971,6 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         else showMenuPopup(menuBtn)
     }
 
-    /** What the panel's hint bar shows: the configured Switch Screen combo. */
-    private fun refreshControllerHints() {
-        panelState.switchKeys.value = mapping.hotkeyCaps(ControllerMapping.HotkeyFunction.SWITCH_SCREEN)
-    }
-
     private fun executeHotkeyFunction(fn: ControllerMapping.HotkeyFunction) {
         when (fn) {
             ControllerMapping.HotkeyFunction.QUICK_SAVE    -> executeQuickSave()
@@ -2148,6 +2142,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
             pausedBeforePanel = userPaused
             setUserPaused(true)
             panelState.focus.intValue = 0
+            panelState.tabFocus.value = panelState.tileCount() == 0
         } else {
             setUserPaused(pausedBeforePanel)
         }
@@ -2233,12 +2228,17 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
             return
         }
         when (event.keyCode) {
-            KeyEvent.KEYCODE_DPAD_LEFT  -> panelState.moveFocus(-1, 0)
-            KeyEvent.KEYCODE_DPAD_RIGHT -> panelState.moveFocus(1, 0)
-            KeyEvent.KEYCODE_DPAD_UP    -> panelState.moveFocus(0, -1)
-            KeyEvent.KEYCODE_DPAD_DOWN  -> panelState.moveFocus(0, 1)
+            KeyEvent.KEYCODE_DPAD_LEFT  -> panelNav(-1, 0)
+            KeyEvent.KEYCODE_DPAD_RIGHT -> panelNav(1, 0)
+            KeyEvent.KEYCODE_DPAD_UP    -> panelNav(0, -1)
+            KeyEvent.KEYCODE_DPAD_DOWN  -> panelNav(0, 1)
+            KeyEvent.KEYCODE_BUTTON_L1  -> if (event.repeatCount == 0) switchPanelTab(-1)
+            KeyEvent.KEYCODE_BUTTON_R1  -> if (event.repeatCount == 0) switchPanelTab(1)
             KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_DPAD_CENTER,
-            KeyEvent.KEYCODE_ENTER -> if (event.repeatCount == 0) activatePanelFocus()
+            KeyEvent.KEYCODE_ENTER -> if (event.repeatCount == 0) {
+                if (panelState.tabFocus.value) panelNav(0, 1)        /* A on the tab bar: into its tiles */
+                else activatePanelFocus()
+            }
             KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_BACK ->
                 if (event.repeatCount == 0) {
                     /* On a tab's own screen, B hands the controller back; on
@@ -2257,14 +2257,46 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         }
     }
 
+    /**
+     * D-pad navigation on the panel.  Up from the top row of tiles (or on a tab with no
+     * tiles) moves the focus onto the tab bar; there left and right change tab, and down
+     * goes back into the tiles.
+     */
+    private fun panelNav(dx: Int, dy: Int) {
+        notePanelActivity()
+        val noTiles = panelState.tileCount() == 0
+        if (panelState.tabFocus.value) {
+            when {
+                dx != 0 -> switchPanelTab(dx)
+                dy > 0 && !noTiles -> { panelState.tabFocus.value = false; panelState.focus.intValue = 0 }
+            }
+            return
+        }
+        if (dy < 0 && (noTiles || panelState.focus.intValue < BottomPanelState.COLUMNS)) {
+            panelState.tabFocus.value = true
+            return
+        }
+        panelState.moveFocus(dx, dy)
+    }
+
+    /** Next or previous tab (wrapping), from the bumpers or the tab bar. */
+    private fun switchPanelTab(step: Int) {
+        notePanelActivity()
+        val tabs = BottomPanelState.Tab.values()
+        val next = tabs[(panelState.screen.value.tab.ordinal + step + tabs.size) % tabs.size]
+        panelActions.onSelectTab(next)
+        panelState.focus.intValue = 0
+        if (panelState.tileCount() == 0) panelState.tabFocus.value = true   /* nothing below to focus */
+    }
+
     /** D-pads that report as a hat axis rather than as keys. */
     private fun handlePanelHat(event: MotionEvent) {
         val x = event.getAxisValue(MotionEvent.AXIS_HAT_X)
         val y = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
-        if (x < -0.5f && panelHatX >= -0.5f) panelState.moveFocus(-1, 0)
-        if (x > 0.5f && panelHatX <= 0.5f) panelState.moveFocus(1, 0)
-        if (y < -0.5f && panelHatY >= -0.5f) panelState.moveFocus(0, -1)
-        if (y > 0.5f && panelHatY <= 0.5f) panelState.moveFocus(0, 1)
+        if (x < -0.5f && panelHatX >= -0.5f) panelNav(-1, 0)
+        if (x > 0.5f && panelHatX <= 0.5f) panelNav(1, 0)
+        if (y < -0.5f && panelHatY >= -0.5f) panelNav(0, -1)
+        if (y > 0.5f && panelHatY <= 0.5f) panelNav(0, 1)
         panelHatX = x
         panelHatY = y
     }
