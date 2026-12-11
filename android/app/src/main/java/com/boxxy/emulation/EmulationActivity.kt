@@ -74,6 +74,7 @@ private const val PANEL_IDLE_MS = 15_000L
 private const val ACTION_PANEL_SLEEP = "com.boxxy.action.PANEL_SLEEP"
 private const val ACTION_SAVE_TEST = "com.boxxy.action.SAVE_TEST"
 private const val ACTION_DELETE_TEST = "com.boxxy.action.DELETE_TEST"
+private const val ACTION_PEEK = "com.boxxy.action.PEEK"
 
 /**
  * Intent extra: a zip of the Xbox dashboard's files (a content URI) to install
@@ -253,6 +254,34 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
                     panelHandler.removeCallbacks(panelIdleRunnable)
                     setPanelSleep(BottomPanelState.Sleep.values()[
                         intent.getIntExtra("mode", 0).coerceIn(0, 2)])
+                }
+                /* Debug: read guest physical memory.  "addr" (hex) and
+                 * "len"; with "path", the bytes go to that file under
+                 * files/; otherwise "count" samples, "period" ms apart, are
+                 * logged as hex under xemu-peek (to watch a game's tables). */
+                ACTION_PEEK -> {
+                    val addr = intent.getStringExtra("addr")?.removePrefix("0x")
+                        ?.toLongOrNull(16)
+                    val len = intent.getIntExtra("len", 64)
+                    val path = intent.getStringExtra("path")
+                    val count = intent.getIntExtra("count", 1)
+                    val period = intent.getIntExtra("period", 100).toLong()
+                    if (emulationStarted && addr != null) Thread {
+                        val t0 = android.os.SystemClock.elapsedRealtime()
+                        if (path != null) {
+                            val f = java.io.File(filesDir, path)
+                            if (f.canonicalPath.startsWith(filesDir.canonicalPath + "/")) {
+                                NativeInterface.debugReadPhys(addr, len)?.let { f.writeBytes(it) }
+                                Log.i("xemu-peek", "wrote $len bytes at 0x${addr.toString(16)} to $path")
+                            }
+                        } else repeat(count) { i ->
+                            val b = NativeInterface.debugReadPhys(addr, len) ?: return@Thread
+                            val t = android.os.SystemClock.elapsedRealtime() - t0
+                            Log.i("xemu-peek", "$i t=$t " +
+                                  b.joinToString("") { "%02x".format(it) })
+                            Thread.sleep(period)
+                        }
+                    }.start()
                 }
                 /* Debug: save or delete a scratch snapshot, for timing
                  * saves.  Only "test_" names, so a slot can never be hit. */
@@ -889,6 +918,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
                 addAction(ACTION_PANEL_SLEEP)
                 addAction(ACTION_SAVE_TEST)
                 addAction(ACTION_DELETE_TEST)
+                addAction(ACTION_PEEK)
             },
             ContextCompat.RECEIVER_EXPORTED
         )

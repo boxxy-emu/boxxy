@@ -167,6 +167,9 @@ object NativeInterface {
      */
     external fun loadState(name: String): String?
 
+    /** Diagnostics (debuggable builds only): copy of guest physical memory. */
+    external fun debugReadPhys(addr: Long, len: Int): ByteArray?
+
     /**
      * Return the names of all snapshots currently stored in the HDD image.
      * Returns an empty array when no snapshots exist or QEMU is not initialized.

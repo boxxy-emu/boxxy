@@ -240,6 +240,22 @@ Java_com_boxxy_NativeInterface_saveState(JNIEnv *env, jclass clazz, jstring name
     return env->NewStringUTF(xemu_android_last_state_error());
 }
 
+/* Diagnostics (debuggable builds only): guest physical memory. */
+JNIEXPORT jbyteArray JNICALL
+Java_com_boxxy_NativeInterface_debugReadPhys(JNIEnv *env, jclass clazz, jlong addr, jint len) {
+    if (len <= 0 || len > (64 << 20)) {
+        return nullptr;
+    }
+    jbyteArray out = env->NewByteArray(len);
+    if (!out) {
+        return nullptr;
+    }
+    jbyte *buf = env->GetByteArrayElements(out, nullptr);
+    xemu_android_debug_read_phys((uint64_t)addr, buf, (uint64_t)len);
+    env->ReleaseByteArrayElements(out, buf, 0);
+    return out;
+}
+
 /* Returns null on success, or the reason it failed. */
 JNIEXPORT jstring JNICALL
 Java_com_boxxy_NativeInterface_loadState(JNIEnv *env, jclass clazz, jstring name) {

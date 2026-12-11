@@ -5532,3 +5532,51 @@ of vCPU cycles, softmmu slow-path loads (`helper_ldul_mmu`) ~1.4%, TLB refill
 (`tlb_set_page_with_attrs`, `x86_cpu_tlb_fill`, `g_tree_find_node`,
 `address_space_translate_for_iotlb`) ~2.5%, `fnstsw` ~1.3%, `tlb_reset_dirty`
 ~1.1%.  Slow frames are more of the same work (catch-up ticks), confirmed.
+
+## CW. HALO MUZZLE FLASH MISSING IN SLOT 2: HALO'S PARTICLE TABLE IS FULL, NOT AN EMULATOR BUG (2026-12-10)
+
+User report: Halo slot 2, fire immediately after loading and hold the trigger
+through a reload (6+ s): the ammo counter drops but the muzzle flash is missing
+for long stretches, FPS counter 29.9.  Reproduces every time.
+
+**Harness** (scratchpad `imm.sh`): screenrecord the top screen at 960x540
+(at 1080p the recorder drops frames under load), load slot 2, play `hold8.rec`
+(RT held 8 s from t=0) as soon as logcat says the slot loaded, count frames
+with warm pixels at the muzzle.  Check the controller is on the game first: on
+the lower screen the game is paused and the run measures nothing.
+
+**Timing decides it, not the renderer:**
+
+| condition | flash frames (8 s hold) |
+|---|---|
+| fire at load (3 runs) | 25, 26, 25-29 |
+| fire 3 s after load (3 runs) | 48, 47, 49 |
+| each of tex_dirty_fast, tex_reset, shader_dirty, vsh_carry, pipe_key_serial, ubo_cmp, nv2a_lockfree, sync_midstream = 0 | 24-29 (baselines 24-29) |
+
+The magazine empties in the same number of frames either way (65 vs 68), so
+Halo runs the same game ticks per frame: not dropped ticks.
+
+**Cause, read from guest RAM** (new debug-only `com.boxxy.action.PEEK`
+broadcast, `NativeInterface.debugReadPhys`): Halo's data arrays carry a
+`@t@d` signature 0x28 bytes into a 0x38-byte header (name[32], max i16, size
+i16, ..., count i16 at +0x30, data ptr at +0x34).  On b40 (this save) the
+`particle` array is at phys 0x227430: max 1024, 112-byte elements, tag handle at
++4 (resolve through the tag index at 0x803A6000).  At the moment slot 2 loads it
+holds 1016 of 1024: 681 `effects\particles\flash\sparks trail` and 171
+`smoke impact` from an explosion just before the save (Wraith mortar trail
+particles are also live).  1.5 s into firing: 1024/1024, 625 sparks still
+alive; 5.5 s: 191 left, refilled by bullet-impact smoke.  Sampled every 100
+ms, the count touches 1024 repeatedly.  The rifle's flash is particles
+(`weapons\assault rifle\effects\fire bullet` -> `part flash h ar` and
+`flash h ar center`) and cannot be created while the table is full; casings and
+impact smoke from the same shots compete for the same slots.
+
+Game behaviour from this save's moment, deterministic for the guest; the
+renderer cannot influence the particle table.  Not verified on real hardware.
+
+Harness traps found: (1) a prefs backup named `main_prefs.xml.bak` is
+SharedPreferences' own backup name, so the app restores from it at start and
+the edited setting never applies -- back up under another name and check the
+applied value in the log.  (2) An earlier draft of this section blamed dropped
+game ticks from 1080p recordings whose own frame drops looked like missing
+flashes; withdrawn.

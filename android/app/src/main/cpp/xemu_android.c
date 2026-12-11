@@ -1,5 +1,6 @@
 #include "qemu/osdep.h"
 #include "exec/tb-flush.h"
+#include "exec/cpu-common.h"
 #include "hw/core/cpu.h"
 #include "qemu/main-loop.h"
 #include "xemu_android.h"
@@ -952,4 +953,14 @@ PFN_vkGetInstanceProcAddr xemu_android_get_vk_proc_addr(void) {
 #else
     return NULL;
 #endif
+}
+
+/*
+ * Diagnostics only, reached from the debuggable-build adb receiver: read guest
+ * physical memory, e.g. to watch a game's own tables while it runs.  Guest RAM
+ * reads go through the RCU-protected address space, so no BQL is needed.
+ */
+void xemu_android_debug_read_phys(uint64_t addr, void *buf, uint64_t len)
+{
+    cpu_physical_memory_read(addr, buf, len);
 }
