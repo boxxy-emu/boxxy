@@ -51,6 +51,7 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.foundation.relocation.bringIntoViewResponder
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -168,8 +169,30 @@ fun GameLibraryScreen(
                 return@derivedStateOf info.visibleItemsInfo.firstOrNull()?.key as? String
             }
             val mid = (info.viewportStartOffset + info.viewportEndOffset) / 2
+            /* The carousel's pick point is the middle, except near either end
+             * of the row: there the cards before the middle never reach it,
+             * so the point slides from the middle out to the end card as the
+             * row scrolls the last stretch.  Every card gets its turn, and the
+             * end card is the pick when the row is against that end. */
+            var point = mid
+            if (carouselNow.value) {
+                val first = info.visibleItemsInfo.firstOrNull { it.index == 0 }
+                val last = info.visibleItemsInfo
+                    .firstOrNull { it.index == info.totalItemsCount - 1 }
+                if (first != null) {
+                    /* Scrolled this far from the start, where the first card's
+                     * middle sits at half a card in. */
+                    val scrolled = -first.offset.x
+                    point = minOf(mid, first.size.width / 2 + scrolled)
+                }
+                if (last != null && point == mid) {
+                    val end = info.viewportEndOffset - info.afterContentPadding
+                    val left = last.offset.x + last.size.width - end
+                    point = maxOf(mid, end - last.size.width / 2 - left)
+                }
+            }
             info.visibleItemsInfo
-                .minByOrNull { kotlin.math.abs(it.offset.x + it.size.width / 2 - mid) }
+                .minByOrNull { kotlin.math.abs(it.offset.x + it.size.width / 2 - point) }
                 ?.key as? String
         }
     }
@@ -195,6 +218,16 @@ fun GameLibraryScreen(
         }
     }
     LaunchedEffect(focusedKey, centreKey, pickedKey, carouselNow.value, games.size) {
+        /* With the controller in the carousel, the selection (and with it
+         * the background art) changes once the row has settled.  Changing it
+         * mid-scroll held up the UI thread for a frame on every press; the
+         * highlight follows focus at once anyway (GameCard below).  The short
+         * wait lets the centring animation start; a new press restarts it. */
+        if (focusedKey != null && carouselNow.value) {
+            kotlinx.coroutines.delay(50)
+            androidx.compose.runtime.snapshotFlow { gridState.isScrollInProgress }
+                .first { !it }
+        }
         (focusedKey ?: (if (carouselNow.value) pickedKey else centreKey)
             ?: games.firstOrNull()?.uri?.toString())
             ?.let { libraryViewModel.select(android.net.Uri.parse(it)) }
@@ -226,7 +259,30 @@ fun GameLibraryScreen(
         val delta = item.offset.x + item.size.width / 2f -
                     (info.viewportStartOffset + info.viewportEndOffset) / 2f
         if (kotlin.math.abs(delta) < 1f) return
-        if (animate) gridState.animateScrollBy(delta) else gridState.scrollBy(delta)
+        if (animate) gridState.animateScrollBy(delta,
+            androidx.compose.animation.core.tween(
+                260, easing = androidx.compose.animation.core.FastOutSlowInEasing))
+        else gridState.scrollBy(delta)
+    }
+    /*
+     * In the carousel the controller's card is centred by one animation of
+     * our own, started the moment focus moves (the effect below).  Focus
+     * scrolling is switched off for the cards: each asks the row to reveal
+     * only a point at its centre, which is already on screen.  Before, focus
+     * scrolled the card just into view (starting at full speed), stopped,
+     * and the effect then centred it with a second animation: a lurch, a
+     * pause and a glide on every press.
+     */
+    val centringResponder = remember {
+        object : androidx.compose.foundation.relocation.BringIntoViewResponder {
+            override fun calculateRectForParent(
+                localRect: androidx.compose.ui.geometry.Rect
+            ): androidx.compose.ui.geometry.Rect =
+                androidx.compose.ui.geometry.Rect(localRect.center, localRect.center)
+            override suspend fun bringChildIntoView(
+                localRect: () -> androidx.compose.ui.geometry.Rect?
+            ) {}
+        }
     }
     /* Focus scrolls a card only until its box touches the edge, which leaves
      * the highlighted card's lift and border cut off at either end of the
@@ -234,10 +290,11 @@ fun GameLibraryScreen(
     val focusMargin = with(androidx.compose.ui.platform.LocalDensity.current) { 16.dp.toPx() }
     LaunchedEffect(focusedKey) {
         val key = focusedKey ?: return@LaunchedEffect
+        /* The carousel keeps the controller's card in the middle, starting
+         * at once (a new press interrupts the last one's animation). */
+        if (carouselNow.value) { centreOn(key, animate = true); return@LaunchedEffect }
         androidx.compose.runtime.snapshotFlow { gridState.isScrollInProgress }
             .first { !it }
-        /* The carousel keeps the controller's card in the middle. */
-        if (carouselNow.value) { centreOn(key, animate = true); return@LaunchedEffect }
         val info = gridState.layoutInfo
         val item = info.visibleItemsInfo.firstOrNull { it.key == key } ?: return@LaunchedEffect
         val start = item.offset.x.toFloat()
@@ -319,6 +376,8 @@ fun GameLibraryScreen(
                         context, QuickResume.gameIdFor(game.uri.toString()))
                 }
                 Box(Modifier
+                    .then(if (carousel) Modifier.bringIntoViewResponder(centringResponder)
+                          else Modifier)
                     .then(if (game.uri == selectedGame?.uri)
                               Modifier.focusRequester(selectedFocus) else Modifier)
                     .onFocusChanged {
@@ -327,9 +386,13 @@ fun GameLibraryScreen(
                     }) {
                     GameCard(
                         game = game,
-                        /* With background art, the card being shown; otherwise
-                         * the one with controller focus. */
-                        highlighted = if (artShown) game.uri == selectedGame?.uri
+                        /* With background art, the card with controller focus,
+                         * else the one being shown (the selection follows the
+                         * focus once the row settles); otherwise the one with
+                         * controller focus. */
+                        highlighted = if (artShown)
+                                          game.uri.toString() ==
+                                              (focusedKey ?: selectedGame?.uri?.toString())
                                       else focusedKey == game.uri.toString(),
                         /* The carousel: a tap highlights; tapping the
                          * highlighted card launches it.  The row stays put
