@@ -2032,6 +2032,9 @@ static void set_blend_constants(PGRAPHVkState *r, const float c[4])
     }
 }
 
+/* debug.xemu.vp_offset (vk/texture.c reads it); see begin_draw(). */
+int g_vk_vp_offset = 1;
+
 static void begin_draw(PGRAPHState *pg)
 {
     PGRAPHVkState *r = pg->vk_renderer_state;
@@ -2077,9 +2080,26 @@ static void begin_draw(PGRAPHState *pg)
                      vp_height = pg->surface_binding_dim.height;
         pgraph_apply_scaling_factor(pg, &vp_width, &vp_height);
 
+        /*
+         * Upscaled, the first row and column of sub-pixels fall outside
+         * geometry that starts on the Xbox pixel edge plus a half-pixel
+         * offset (0.5, the D3D convention): at 1x the first pixel centre
+         * (0.5) is on the edge and covered, at 3x the first sub-pixel centre
+         * (0.17) is not.  Those sub-pixels keep stale contents, and an effect
+         * that samples past the edge with clamp smears them inward: Halo's
+         * zoom blur reads 4.9 px outside the top and left (FINDINGS CX).
+         * Shift the viewport up-left so sub-pixel centres line up with the
+         * pixel centres (upstream xemu PR #3065).  debug.xemu.vp_offset=0
+         * turns it off.
+         */
+        float vp_offset = pg->surface_scale_factor > 1 && g_vk_vp_offset
+                          ? 0.5f * (pg->surface_scale_factor - 1) + 0.25f
+                          : 0.0f;
         VkViewport viewport = {
-            .width = vp_width,
-            .height = vp_height,
+            .x = -vp_offset,
+            .y = -vp_offset,
+            .width = vp_width + vp_offset,
+            .height = vp_height + vp_offset,
             .minDepth = 0.0,
             .maxDepth = 1.0,
         };

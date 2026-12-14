@@ -674,6 +674,11 @@ static void tex_stats_maybe_log(void)
                     __system_property_get("debug.xemu.pgraph_log", v) > 0 &&
                         v[0] == '1');
         {
+            extern int g_vk_vp_offset;  /* vk/draw.c begin_draw() */
+            g_vk_vp_offset = !(__system_property_get("debug.xemu.vp_offset", v) > 0 &&
+                               v[0] == '0');
+        }
+        {
             extern int g_nv2a_ubo_cmp;
             extern uint64_t g_nv2a_ubo_updates, g_nv2a_ubo_changed,
                 g_nv2a_ubo_missed;

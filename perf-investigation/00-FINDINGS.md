@@ -5580,3 +5580,43 @@ the edited setting never applies -- back up under another name and check the
 applied value in the log.  (2) An earlier draft of this section blamed dropped
 game ticks from 1080p recordings whose own frame drops looked like missing
 flashes; withdrawn.
+
+## CX. HALO PISTOL-ZOOM EDGE STRIP AT 3x: THE FIRST SUB-PIXEL ROW/COLUMN IS NEVER RENDERED (2026-12-10)
+
+User report: zoomed with the pistol (R3) in Halo, a strip of noise along the
+top and left of the picture.  Repro: load slot 6, press R3 (`zoom.rec`,
+`DOWN,8192`), screenshot the top screen, measure column-to-column noise at
+the picture's left edge (x 240-254 on the 1920x1080 capture).
+
+| condition | left-edge strip |
+|---|---|
+| 3x, Turnip | ~12 screen px (5 Xbox px), noise 4.8-4.9 |
+| 3x, stock Qualcomm | same |
+| 1x | none |
+
+Upstream knows the symptom (xemu #57, "visual artifacts along screen
+margins", lists Halo; fixed at 1x by #2183, >1x left open).
+
+**Cause** (temporary per-draw log: targets, textures, vertices, shader
+source and constants; removed afterwards).  Zoomed, Halo blurs the frame in
+two full-screen passes: scene `22c4000` -> `2198000` (the depth buffer's
+memory, reused as a colour target) -> back.  Each pass takes three plain 2D
+taps of a linear surface texture, coordinates from the vertex program
+(`DPH oTn, v4, c[17..22]`): `uv + 0.5`, `uv*0.983 + 5.9`, `uv*1.017 - 4.9`.
+The third tap reads 4.9 px outside the top-left (16 px outside the
+bottom-right) and clamp-to-edge repeats the outermost texel.  On hardware
+that texel is picture.  Here it is not: Halo's viewport offset c[59] =
+320.531/240.531 truncates (`roundScreenCoords`) to a 0.5 edge.  At 1x the
+first pixel centre, 0.5, is on the edge and covered (top-left rule); at 3x the
+first sub-pixel centre, 0.17, is outside, so host row and column 0 are never
+drawn and keep stale contents, which the blur smears 5 px inward.  Bottom and
+right edges are covered (geometry reaches 640.5).
+
+**Fix** (`vk/draw.c` `begin_draw`, from upstream PR #3065, unmerged): above
+1x, viewport x/y = -(0.5*(scale-1) + 0.25) host px, width/height grown by
+the same, so sub-pixel centres line up with the pixel centres.  A/B in one
+process, prop re-read between runs: on 0.1 / 0.1, off 4.8-4.9 / 4.8-4.9
+(left), on 0.2 / off 3.2 (top).  Right and bottom edges and the unzoomed
+picture unchanged.  `debug.xemu.vp_offset=0` turns it off.  It moves every
+upscaled draw by up to 0.42 Xbox px, so check other games at >1x.
+
