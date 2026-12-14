@@ -177,6 +177,8 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
     // ── Dual-screen mode (see DualScreen.kt) ──────────────────────────────────
     private val panelState = BottomPanelState()
     private var bottomScreen: BottomScreenPresentation? = null
+    /** The Toggle Dual Screen hotkey turned the panel off for this session. */
+    private var dualScreenSuspended = false
     /** Pause state to restore when the controller goes back to the game. */
     private var pausedBeforePanel = false
     private var panelHatX = 0f
@@ -2001,6 +2003,26 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         else showMenuPopup(menuBtn)
     }
 
+    /**
+     * The Toggle Dual Screen hotkey: take the panel off the lower screen, so
+     * Android and whatever the player opens there (a guide, say) have it,
+     * and put it back.  Only for this session; the setting is unchanged.
+     *
+     * Android sends the controller to the screen touched last, so once the
+     * player uses an app down there, the controller drives that app until
+     * they tap the game.
+     */
+    private fun toggleDualScreen() {
+        if (!mainPrefs.getBoolean("dual_screen", false) || companionDisplay() == null) {
+            showMessage("Dual screen is off in Settings")
+            return
+        }
+        dualScreenSuspended = !dualScreenSuspended
+        refreshDualScreen()
+        showMessage(if (dualScreenSuspended) "Single screen mode active"
+                    else "Dual screen mode active")
+    }
+
     private fun executeHotkeyFunction(fn: ControllerMapping.HotkeyFunction) {
         when (fn) {
             ControllerMapping.HotkeyFunction.QUICK_SAVE    -> executeQuickSave()
@@ -2021,6 +2043,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
                     showMenuPopup(menuBtn)
                 }
             ControllerMapping.HotkeyFunction.SWITCH_SCREEN -> switchScreen()
+            ControllerMapping.HotkeyFunction.TOGGLE_DUAL_SCREEN -> toggleDualScreen()
             ControllerMapping.HotkeyFunction.CYCLE_OVERLAY -> cycleOverlayMode()
             ControllerMapping.HotkeyFunction.TOGGLE_FPS    -> toggleFpsOverlay()
             ControllerMapping.HotkeyFunction.BENCH_SAVE    -> executeBenchSave()
@@ -2123,7 +2146,8 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
 
     /** Show or hide the panel to match the setting and the displays present. */
     private fun refreshDualScreen() {
-        val target = if (mainPrefs.getBoolean("dual_screen", false)) companionDisplay() else null
+        val target = if (mainPrefs.getBoolean("dual_screen", false) && !dualScreenSuspended)
+                         companionDisplay() else null
         val current = bottomScreen
         if (current != null && current.display.displayId != target?.displayId) {
             hideDualScreen()
@@ -2255,6 +2279,12 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
              mapping.matchHotkey(panelHeld) == ControllerMapping.HotkeyFunction.SWITCH_SCREEN)) {
             panelHeld.clear()
             setPanelController(false)
+            return
+        }
+        if (event.repeatCount == 0 &&
+            mapping.matchHotkey(panelHeld) == ControllerMapping.HotkeyFunction.TOGGLE_DUAL_SCREEN) {
+            panelHeld.clear()
+            toggleDualScreen()
             return
         }
         when (event.keyCode) {

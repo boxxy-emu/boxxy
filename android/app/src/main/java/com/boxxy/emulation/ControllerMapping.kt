@@ -95,6 +95,9 @@ class ControllerMapping(context: Context) {
         TOGGLE_FPS("Toggle FPS Overlay"),
         /** Move the controller between the game and the lower screen (dual-screen devices). */
         SWITCH_SCREEN("Switch Screen"),
+        /** Turn the lower-screen panel off for now, handing that screen back to
+         *  Android (a guide in a browser, say), and on again.  Not saved. */
+        TOGGLE_DUAL_SCREEN("Toggle Dual Screen"),
         BENCH_SAVE("Benchmark Save"),
     }
 
