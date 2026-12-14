@@ -1615,7 +1615,7 @@ static void bind_descriptor_sets(PGRAPHState *pg)
 static void begin_query(PGRAPHVkState *r)
 {
     assert(r->in_command_buffer);
-    assert(!r->in_render_pass);
+    assert(r->in_render_pass);
     assert(!r->query_in_flight);
 
     // FIXME: We should handle this. Make the query buffer bigger, but at least
@@ -1623,8 +1623,6 @@ static void begin_query(PGRAPHVkState *r)
     assert(r->num_queries_in_flight < r->max_queries_in_flight);
 
     nv2a_profile_inc_counter(NV2A_PROF_QUERY);
-    vkCmdResetQueryPool(r->command_buffer, r->query_pool,
-                        r->num_queries_in_flight, 1);
     vkCmdBeginQuery(r->command_buffer, r->query_pool, r->num_queries_in_flight,
                     VK_QUERY_CONTROL_PRECISE_BIT);
 
@@ -1636,7 +1634,7 @@ static void begin_query(PGRAPHVkState *r)
 static void end_query(PGRAPHVkState *r)
 {
     assert(r->in_command_buffer);
-    assert(!r->in_render_pass);
+    assert(r->in_render_pass);
     assert(r->query_in_flight);
 
     vkCmdEndQuery(r->command_buffer, r->query_pool,
@@ -1751,6 +1749,9 @@ static void begin_render_pass(PGRAPHState *pg)
 static void end_render_pass(PGRAPHVkState *r)
 {
     if (r->in_render_pass) {
+        if (r->query_in_flight) {
+            end_query(r);
+        }
         vkCmdEndRenderPass(r->command_buffer);
         r->in_render_pass = false;
     }
@@ -1780,9 +1781,6 @@ void pgraph_vk_finish(PGRAPHState *pg, FinishReason finish_reason)
 
         if (r->in_render_pass) {
             end_render_pass(r);
-        }
-        if (r->query_in_flight) {
-            end_query(r);
         }
         VK_CHECK(vkEndCommandBuffer(r->command_buffer));
 
@@ -1869,6 +1867,8 @@ void pgraph_vk_begin_command_buffer(PGRAPHState *pg)
     };
     VK_CHECK(vkBeginCommandBuffer(r->command_buffer,
                                   &command_buffer_begin_info));
+    vkCmdResetQueryPool(r->command_buffer, r->query_pool, 0,
+                        r->max_queries_in_flight);
     r->command_buffer_start_time = pg->draw_time;
     r->in_command_buffer = true;
 }
@@ -1889,9 +1889,6 @@ void pgraph_vk_ensure_not_in_render_pass(PGRAPHState *pg)
     PGRAPHVkState *r = pg->vk_renderer_state;
 
     end_render_pass(r);
-    if (r->query_in_flight) {
-        end_query(r);
-    }
 }
 
 VkCommandBuffer pgraph_vk_begin_nondraw_commands(PGRAPHState *pg)
@@ -2041,21 +2038,6 @@ static void begin_draw(PGRAPHState *pg)
 
     assert(r->in_command_buffer);
 
-    // Visibility testing
-    if (!pg->clearing && pg->zpass_pixel_count_enable) {
-        if (r->new_query_needed && r->query_in_flight) {
-            end_render_pass(r);
-            end_query(r);
-        }
-        if (!r->query_in_flight) {
-            end_render_pass(r);
-            begin_query(r);
-        }
-    } else if (r->query_in_flight) {
-        end_render_pass(r);
-        end_query(r);
-    }
-
     if (pg->clearing) {
         end_render_pass(r);
     }
@@ -2065,6 +2047,15 @@ static void begin_draw(PGRAPHState *pg)
     if (!r->in_render_pass) {
         begin_render_pass(pg);
         must_bind_pipeline = true;
+    }
+
+    // Visibility testing
+    bool query_needed = !pg->clearing && pg->zpass_pixel_count_enable;
+    if (r->query_in_flight && (!query_needed || r->new_query_needed)) {
+        end_query(r);
+    }
+    if (query_needed && !r->query_in_flight) {
+        begin_query(r);
     }
 
     if (must_bind_pipeline) {
