@@ -394,6 +394,7 @@ typedef struct PGRAPHVkState {
     int blend_constants_resend;
     bool blend_constants_stale; /* a no-colour pipeline was bound since */
     float blend_constants[4]; /* last value set in the command buffer */
+    uint32_t max_1d_compute_group_size;
     VkDevice device;
     VmaAllocator allocator;
     uint32_t allocator_last_submit_index;
