@@ -68,9 +68,18 @@ private const val TAP_HOLD_MS = 100L
 const val EXTRA_QUICK_RESUME = "quick_resume"
 /** The lower screen's Quick tab contents (see QuickAction). */
 private const val PREF_QUICK_ACTIONS = "panel_quick_actions"
+private const val PREF_QUICK_EXIT_ADDED = "panel_quick_exit_added"
 /** main_prefs: lower screen during play -- 0 stay on, 1 dim, 2 turn off. */
 const val PREF_PANEL_IDLE = "dual_screen_idle"
 private const val PANEL_IDLE_MS = 15_000L
+private const val EDIT_IDLE_MS = 8_000L
+/** How long a tile that opens another screen shows its press first. */
+private const val PULSE_NAV_MS = 120L
+/** Keys that, after a touch, only reveal the controller highlight. */
+private val REVEAL_KEYS = setOf(
+    KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_UP,
+    KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_DPAD_CENTER,
+    KeyEvent.KEYCODE_ENTER)
 private const val ACTION_PANEL_SLEEP = "com.boxxy.action.PANEL_SLEEP"
 private const val ACTION_SAVE_TEST = "com.boxxy.action.SAVE_TEST"
 private const val ACTION_DELETE_TEST = "com.boxxy.action.DELETE_TEST"
@@ -789,7 +798,10 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
             /* With the lower screen in use, the menu opens there instead of
              * over the game. */
             setOnClickListener {
-                if (bottomScreen != null) openPanelMenu() else showMenuPopup(this)
+                /* Exit lives on the panel only if the player kept it there. */
+                if (bottomScreen != null && QuickAction.EXIT in panelState.quickActions.value)
+                    openPanelQuick()
+                else showMenuPopup(this)
             }
         }
         controllerPill = TextView(this).apply {
@@ -2037,7 +2049,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
              * hands it the controller -- whoever pressed it holds one. */
             ControllerMapping.HotkeyFunction.OPEN_MENU     ->
                 if (bottomScreen != null) {
-                    openPanelMenu()
+                    openPanelQuick()
                     setPanelController(true)
                 } else {
                     showMenuPopup(menuBtn)
@@ -2093,6 +2105,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
                 stateOpInFlight = false
                 quietBenchWatch(BENCH_QUIET_MS)
                 showMessage(err ?: okMsg, isError = err != null)
+                panelHaptic(err == null)
             }
         }.start()
     }
@@ -2155,8 +2168,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         if (target != null && bottomScreen == null) {
             panelState.quickSlot.intValue = quickSaveSlot
             panelState.paused.value = userPaused
-            panelState.quickActions.value =
-                QuickAction.decode(prefs.getString(PREF_QUICK_ACTIONS, null))
+            panelState.quickActions.value = loadQuickActions()
             panelState.exitLabel.value =
                 if (launchedExternally) "Exit game" else "Exit to library"
             panelIdleMode = mainPrefs.getInt(PREF_PANEL_IDLE, 0)
@@ -2172,13 +2184,33 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         }
     }
 
+    /**
+     * The player's Quick tab.  Sets saved before the Menu tab was folded in
+     * get Exit added once, at the end, since that tab was its only home.
+     */
+    private fun loadQuickActions(): List<QuickAction> {
+        var list = QuickAction.decode(prefs.getString(PREF_QUICK_ACTIONS, null))
+        if (!prefs.getBoolean(PREF_QUICK_EXIT_ADDED, false)) {
+            if (QuickAction.EXIT !in list && list.size < BottomPanelState.MAX_QUICK_ACTIONS &&
+                prefs.contains(PREF_QUICK_ACTIONS)) {
+                list = list + QuickAction.EXIT
+                prefs.edit().putString(PREF_QUICK_ACTIONS, QuickAction.encode(list)).apply()
+            }
+            prefs.edit().putBoolean(PREF_QUICK_EXIT_ADDED, true).apply()
+        }
+        return list
+    }
+
     private fun hideDualScreen() {
         panelHandler.removeCallbacks(panelIdleRunnable)
+        panelHandler.removeCallbacks(editIdleRunnable)
         panelState.sleep.value = BottomPanelState.Sleep.AWAKE
         if (panelState.controllerHere.value) setPanelController(false)
         bottomScreen?.dismiss()
         bottomScreen = null
         panelState.screen.value = BottomPanelState.Screen.HOME
+        panelState.editing.value = false
+        panelState.holding.value = false
     }
 
     /**
@@ -2220,8 +2252,24 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
     private var panelIdleMode = 0
     private val panelIdleRunnable = Runnable { maybeSleepPanel() }
 
+    /* Rearranging ends by itself after a spell with no touch or button on
+     * the panel, e.g. when the player went back to the game without Done. */
+    private val editIdleRunnable: Runnable = object : Runnable {
+        override fun run() {
+            when {
+                !panelState.editing.value -> {}
+                panelState.dragging.value -> panelHandler.postDelayed(this, EDIT_IDLE_MS)
+                else -> panelActions.onEditQuick(false)
+            }
+        }
+    }
+
     private fun notePanelActivity() {
         panelHandler.removeCallbacks(panelIdleRunnable)
+        if (panelState.editing.value) {
+            panelHandler.removeCallbacks(editIdleRunnable)
+            panelHandler.postDelayed(editIdleRunnable, EDIT_IDLE_MS)
+        }
         if (panelState.sleep.value != BottomPanelState.Sleep.AWAKE) {
             setPanelSleep(BottomPanelState.Sleep.AWAKE)
         }
@@ -2274,6 +2322,14 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         if (event.action == KeyEvent.ACTION_UP) panelHeld.remove(event.keyCode)
         if (event.action != KeyEvent.ACTION_DOWN) return
         panelHeld.add(event.keyCode)
+        /* After a touch the highlight is hidden; the first D-pad or A press
+         * shows where it is rather than moving it or pressing a tile unseen. */
+        if (panelState.touchMode.value && event.keyCode in REVEAL_KEYS) {
+            panelState.touchMode.value = false
+            notePanelActivity()
+            return
+        }
+        panelState.touchMode.value = false
         if (event.repeatCount == 0 &&
             (event.keyCode == KeyEvent.KEYCODE_BUTTON_MODE ||
              mapping.matchHotkey(panelHeld) == ControllerMapping.HotkeyFunction.SWITCH_SCREEN)) {
@@ -2285,6 +2341,12 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
             mapping.matchHotkey(panelHeld) == ControllerMapping.HotkeyFunction.TOGGLE_DUAL_SCREEN) {
             panelHeld.clear()
             toggleDualScreen()
+            return
+        }
+        if (panelState.editing.value) { handleEditKey(event); return }
+        if (event.keyCode == KeyEvent.KEYCODE_BUTTON_Y && event.repeatCount == 0 &&
+            panelState.screen.value == BottomPanelState.Screen.HOME) {
+            panelActions.onEditQuick(true)
             return
         }
         when (event.keyCode) {
@@ -2305,7 +2367,6 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
                      * a sub-screen it steps up one level. */
                     when (panelState.screen.value) {
                         BottomPanelState.Screen.HOME,
-                        BottomPanelState.Screen.MENU,
                         BottomPanelState.Screen.PERF -> setPanelController(false)
                         BottomPanelState.Screen.CONFIRM_EXIT ->
                             panelActions.onConfirmExit(false)
@@ -2324,6 +2385,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
      */
     private fun panelNav(dx: Int, dy: Int) {
         notePanelActivity()
+        if (panelState.editing.value) { editNav(dx, dy); return }
         val noTiles = panelState.tileCount() == 0
         if (panelState.tabFocus.value) {
             when {
@@ -2339,9 +2401,84 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         panelState.moveFocus(dx, dy)
     }
 
+    /**
+     * The controller in the Quick-tab editor.  A picks up the highlighted
+     * tile (the D-pad then moves it) and drops it; on the tray, A adds.  X
+     * removes, Y or B finishes.
+     */
+    private fun handleEditKey(event: KeyEvent) {
+        if (event.action != KeyEvent.ACTION_DOWN) return
+        notePanelActivity()
+        val chosen = panelState.quickActions.value
+        val i = panelState.focus.intValue
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_DPAD_LEFT  -> editNav(-1, 0)
+            KeyEvent.KEYCODE_DPAD_RIGHT -> editNav(1, 0)
+            KeyEvent.KEYCODE_DPAD_UP    -> editNav(0, -1)
+            KeyEvent.KEYCODE_DPAD_DOWN  -> editNav(0, 1)
+            KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_DPAD_CENTER,
+            KeyEvent.KEYCODE_ENTER -> if (event.repeatCount == 0) {
+                when {
+                    panelState.holding.value -> panelState.holding.value = false
+                    i < chosen.size -> panelState.holding.value = true
+                    else -> QuickAction.available(chosen).getOrNull(i - chosen.size)
+                        ?.let { panelActions.onToggleQuickAction(it) }
+                }
+            }
+            KeyEvent.KEYCODE_BUTTON_X -> if (event.repeatCount == 0 && !panelState.holding.value &&
+                                             i < chosen.size) {
+                panelActions.onToggleQuickAction(chosen[i])
+            }
+            KeyEvent.KEYCODE_BUTTON_Y, KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_BACK ->
+                if (event.repeatCount == 0) panelActions.onEditQuick(false)
+            KeyEvent.KEYCODE_BUTTON_START ->
+                if (event.repeatCount == 0) { panelActions.onEditQuick(false); setPanelController(false) }
+        }
+    }
+
+    /**
+     * D-pad in the editor.  The highlight runs over the tab's tiles (four to
+     * a row) and down into the tray below, a single row.  Holding a tile,
+     * the D-pad moves the tile itself instead.
+     */
+    private fun editNav(dx: Int, dy: Int) {
+        val cols = BottomPanelState.COLUMNS
+        val chosen = panelState.quickActions.value
+        val trayCount = QuickAction.available(chosen).size
+        val i = panelState.focus.intValue
+        if (panelState.holding.value) {
+            if (i >= chosen.size) { panelState.holding.value = false; return }
+            val to = (i + dx + dy * cols).coerceIn(0, chosen.size - 1)
+            if (to != i) {
+                panelActions.onMoveQuickAction(i, to)
+                panelState.focus.intValue = to
+            }
+            return
+        }
+        panelState.focus.intValue = if (i < chosen.size) {
+            val row = i / cols
+            val lastRow = (chosen.size - 1) / cols
+            when {
+                dx != 0 -> (i + dx).coerceIn(0, chosen.size - 1)
+                dy < 0 -> if (row > 0) i - cols else i
+                dy > 0 && row < lastRow -> minOf(i + cols, chosen.size - 1)
+                dy > 0 && trayCount > 0 -> chosen.size
+                else -> i
+            }
+        } else {
+            val t = i - chosen.size
+            when {
+                dx != 0 -> chosen.size + (t + dx).coerceIn(0, trayCount - 1)
+                dy < 0 && chosen.isNotEmpty() -> chosen.size - 1
+                else -> i
+            }
+        }
+    }
+
     /** Next or previous tab (wrapping), from the bumpers or the tab bar. */
     private fun switchPanelTab(step: Int) {
         notePanelActivity()
+        if (panelState.editing.value) return
         val tabs = BottomPanelState.Tab.values()
         val next = tabs[(panelState.screen.value.tab.ordinal + step + tabs.size) % tabs.size]
         panelActions.onSelectTab(next)
@@ -2353,6 +2490,13 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
     private fun handlePanelHat(event: MotionEvent) {
         val x = event.getAxisValue(MotionEvent.AXIS_HAT_X)
         val y = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
+        if (panelState.touchMode.value && (kotlin.math.abs(x) > 0.5f || kotlin.math.abs(y) > 0.5f)) {
+            panelState.touchMode.value = false        /* reveal the highlight, as in handlePanelKey */
+            notePanelActivity()
+            panelHatX = x
+            panelHatY = y
+            return
+        }
         if (x < -0.5f && panelHatX >= -0.5f) panelNav(-1, 0)
         if (x > 0.5f && panelHatX <= 0.5f) panelNav(1, 0)
         if (y < -0.5f && panelHatY >= -0.5f) panelNav(0, -1)
@@ -2363,15 +2507,12 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
 
     private fun activatePanelFocus() {
         val i = panelState.focus.intValue
+        /* The same press feedback a tap gets: the tile's pulse and a tick. */
+        panelState.pulse(panelState.screen.value, i)
+        bottomScreen?.window?.decorView?.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         when (panelState.screen.value) {
-            BottomPanelState.Screen.HOME -> {
-                val chosen = panelState.quickActions.value
-                if (i < chosen.size) panelActions.onQuickAction(chosen[i])
-                else panelActions.onCustomize()
-            }
-            BottomPanelState.Screen.CUSTOMIZE ->
-                QuickAction.values().getOrNull(i)?.let { panelActions.onToggleQuickAction(it) }
-            BottomPanelState.Screen.MENU -> panelActions.onMenuTile(i)
+            BottomPanelState.Screen.HOME ->
+                panelState.quickActions.value.getOrNull(i)?.let { panelActions.onQuickAction(it) }
             BottomPanelState.Screen.CONFIRM_EXIT -> panelActions.onConfirmExit(i == 0)
             BottomPanelState.Screen.PERF -> {}
             else -> panelState.slots.value.getOrNull(i)?.let { panelActions.onSlot(it.number) }
@@ -2382,11 +2523,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         /* A swipe or tab tap lands on the tab's own screen. */
         override fun onSelectTab(tab: BottomPanelState.Tab) {
             when (tab) {
-                BottomPanelState.Tab.QUICK -> {
-                    refreshPanelMenuLabels()
-                    openPanelScreen(BottomPanelState.Screen.HOME)
-                }
-                BottomPanelState.Tab.MENU -> openPanelMenu()
+                BottomPanelState.Tab.QUICK -> openPanelQuick()
                 BottomPanelState.Tab.PERF -> openPanelScreen(BottomPanelState.Screen.PERF)
             }
             panelState.activeSlot.value = null
@@ -2398,9 +2535,13 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
                 QuickAction.QUICK_SAVE     -> executeQuickSave()
                 QuickAction.QUICK_LOAD     -> executeQuickLoad()
                 QuickAction.QUICK_SLOT     -> changeQuickSaveSlot(+1)
-                QuickAction.SAVE           -> openPanelSlots(isSave = true)
-                QuickAction.LOAD           -> openPanelSlots(isSave = false)
+                QuickAction.SAVE           -> afterPulse { openPanelSlots(isSave = true) }
+                QuickAction.LOAD           -> afterPulse { openPanelSlots(isSave = false) }
                 QuickAction.SCREENSHOT     -> takeScreenshot()
+                QuickAction.EXIT           -> afterPulse {
+                    openPanelScreen(BottomPanelState.Screen.CONFIRM_EXIT) }
+                QuickAction.BRIGHTNESS     -> panelState.brightnessLabel.value = cycleBrightness()
+                QuickAction.WIDESCREEN     -> panelState.widescreenLabel.value = toggleWidescreen()
                 QuickAction.OVERLAY        -> panelState.overlayLabel.value = cycleOverlayMode()
                 QuickAction.PERF_OVERLAY   -> panelState.perfLabel.value = togglePerfOverlay()
                 QuickAction.MAP_CONTROLS   -> startActivity(
@@ -2414,7 +2555,18 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
             }
         }
 
-        override fun onCustomize() = openPanelScreen(BottomPanelState.Screen.CUSTOMIZE)
+        override fun onEditQuick(editing: Boolean) {
+            panelHandler.removeCallbacks(editIdleRunnable)
+            if (editing) {
+                refreshPanelMenuLabels()
+                panelHandler.postDelayed(editIdleRunnable, EDIT_IDLE_MS)
+            }
+            panelState.editing.value = editing
+            panelState.holding.value = false
+            panelState.screen.value = BottomPanelState.Screen.HOME
+            panelState.tabFocus.value = false
+            panelState.focus.intValue = 0
+        }
 
         override fun onToggleQuickAction(action: QuickAction) {
             val chosen = panelState.quickActions.value
@@ -2423,17 +2575,30 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
                             "remove one first", isError = true)
                 return
             }
-            val next = QuickAction.decode(QuickAction.encode(
-                if (action in chosen) chosen - action else chosen + action))
-            panelState.quickActions.value = next
-            prefs.edit().putString(PREF_QUICK_ACTIONS, QuickAction.encode(next)).apply()
+            saveQuickActions(if (action in chosen) chosen - action else chosen + action)
+            /* Keep the highlight in range of what is left. */
+            panelState.focus.intValue =
+                panelState.focus.intValue.coerceAtMost(maxOf(0, panelState.tileCount() - 1))
+        }
+
+        override fun onMoveQuickAction(from: Int, to: Int) {
+            val list = panelState.quickActions.value.toMutableList()
+            if (from !in list.indices || to !in list.indices) return
+            list.add(to, list.removeAt(from))
+            saveQuickActions(list)
         }
 
         override fun onSlot(number: Int) = panelSlotOp(number)
 
+        private fun saveQuickActions(list: List<QuickAction>) {
+            panelState.quickActions.value = list
+            prefs.edit().putString(PREF_QUICK_ACTIONS, QuickAction.encode(list)).apply()
+        }
+
         override fun onBackToHome() {
             panelState.screen.value = BottomPanelState.Screen.HOME
             panelState.activeSlot.value = null
+            panelState.slotDone.value = null
             panelState.focus.intValue = 0
         }
 
@@ -2441,40 +2606,22 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
             setPanelController(!panelState.controllerHere.value)
 
         override fun onPanelTouched(): Boolean {
-            val wasAsleep = panelState.sleep.value != BottomPanelState.Sleep.AWAKE
+            panelState.touchMode.value = true
+            /* Only a black panel eats the waking touch: a dimmed one still
+             * shows its tiles, and a tap on one should press it. */
+            val wasAsleep = panelState.sleep.value == BottomPanelState.Sleep.BLANK
             if (!panelState.controllerHere.value && hasPhysicalGamepad()) setPanelController(true)
             notePanelActivity()
             return wasAsleep
-        }
-
-        override fun onMenuTile(index: Int) {
-            when (index) {
-                BottomPanelState.MENU_OVERLAY ->
-                    panelState.overlayLabel.value = cycleOverlayMode()
-                BottomPanelState.MENU_PERF ->
-                    panelState.perfLabel.value = togglePerfOverlay()
-                BottomPanelState.MENU_BRIGHTNESS ->
-                    panelState.brightnessLabel.value = cycleBrightness()
-                BottomPanelState.MENU_WIDESCREEN ->
-                    panelState.widescreenLabel.value = toggleWidescreen()
-                BottomPanelState.MENU_MAP_CONTROLS -> startActivity(
-                    Intent(this@EmulationActivity, MappingActivity::class.java))
-                BottomPanelState.MENU_RECORD -> {
-                    toggleRecording()
-                    refreshPanelMenuLabels()
-                }
-                BottomPanelState.MENU_PLAY_RECORDING -> showPlayRecordingDialog()
-                BottomPanelState.MENU_EXIT ->
-                    openPanelScreen(BottomPanelState.Screen.CONFIRM_EXIT)
-            }
         }
 
         override fun onConfirmExit(exit: Boolean) {
             if (exit) {
                 exitToLibrary()
             } else {
-                openPanelMenu()
-                panelState.focus.intValue = BottomPanelState.MENU_EXIT
+                openPanelQuick()
+                panelState.focus.intValue =
+                    panelState.quickActions.value.indexOf(QuickAction.EXIT).coerceAtLeast(0)
             }
         }
     }
@@ -2493,9 +2640,9 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         panelState.recordingBusy.value = InputRecorder.isPlaying
     }
 
-    private fun openPanelMenu() {
+    private fun openPanelQuick() {
         refreshPanelMenuLabels()
-        openPanelScreen(BottomPanelState.Screen.MENU)
+        openPanelScreen(BottomPanelState.Screen.HOME)
     }
 
     private fun openPanelScreen(screen: BottomPanelState.Screen) {
@@ -2509,9 +2656,32 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         panelState.slots.value = slotInfos()
     }
 
+    /**
+     * Run a tile's action that opens another screen a moment later, so the
+     * press pulse on the tile is seen first -- switching at once removed the
+     * tile before its flash could play.  A second press in that moment is
+     * ignored.
+     */
+    private var navPending = false
+    private fun afterPulse(open: () -> Unit) {
+        if (navPending) return
+        navPending = true
+        panelHandler.postDelayed({
+            navPending = false
+            if (bottomScreen != null && panelState.screen.value == BottomPanelState.Screen.HOME) open()
+        }, PULSE_NAV_MS)
+    }
+
+    /** A save or load finished: a confirming buzz, or the error one. */
+    private fun panelHaptic(ok: Boolean) {
+        bottomScreen?.window?.decorView?.performHapticFeedback(
+            if (ok) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.REJECT)
+    }
+
     private fun openPanelSlots(isSave: Boolean) {
         refreshPanelSlots()
         panelState.activeSlot.value = null
+        panelState.slotDone.value = null
         panelState.focus.intValue = 0
         panelState.screen.value = if (isSave) BottomPanelState.Screen.SAVE_SLOTS
                                   else BottomPanelState.Screen.LOAD_SLOTS
@@ -2532,9 +2702,13 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
             runOnUiThread {
                 panelState.busy.value = false
                 refreshPanelSlots()
+                panelHaptic(err == null)
                 if (err == null) {
                     showMessage(if (isSave) "Saved to slot $number" else "Loaded slot $number")
-                    root.postDelayed({ panelActions.onBackToHome() }, 400)
+                    /* The slot shows a tick for a moment before the panel
+                     * goes back, so the press visibly landed. */
+                    panelState.slotDone.value = number
+                    root.postDelayed({ panelActions.onBackToHome() }, 900)
                     /* A load means "play from here": give the controller back
                      * to the game, which restores the pause state the player
                      * had before taking it.  Left on the panel, the game

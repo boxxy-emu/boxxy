@@ -13,6 +13,34 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.animation.core.Animatable
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.IconButton
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.ui.platform.LocalView
+import android.view.HapticFeedbackConstants
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.layout.offset
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateOffsetAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.runtime.key
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.zIndex
+import kotlin.math.roundToInt
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Arrangement
@@ -71,8 +99,9 @@ import kotlinx.coroutines.launch
 /*
  * Dual-screen mode: the second screen of a dual-screen handheld (the AYN Thor's
  * lower panel) becomes a companion panel while a game runs -- quick actions,
- * the in-game menu and performance numbers -- leaving the game image on the
- * top screen alone.  Three tabs, switched by swiping (or tapping a tab).
+ * the in-game menu's settings and performance numbers -- leaving the game
+ * image on the top screen alone.  Two tabs, switched by swiping (or tapping a
+ * tab): the player's own set of actions, and Performance.
  *
  * Opt-in.  In single-screen mode the lower screen belongs to Android and to
  * whatever the user runs there, and this code never touches it.
@@ -110,18 +139,17 @@ data class PerfSnapshot(
 
 /** Observable state of the lower-screen panel; owned by EmulationActivity. */
 class BottomPanelState {
-    /** The three tabs, shown as icons only (Material Symbols).  Each has a
-     *  root screen; Quick and Menu have sub-screens. */
+    /** The two tabs, shown as icons only (Material Symbols).  Each has a
+     *  root screen; Quick has sub-screens.  (A third, Menu, held the in-game
+     *  menu's settings; they are Quick actions now.) */
     enum class Tab(val title: String, @DrawableRes val icon: Int) {
         QUICK("Quick actions", R.drawable.ic_panel_star),
-        MENU("Menu", R.drawable.ic_panel_home),
         PERF("Performance", R.drawable.ic_panel_speed_4),
     }
 
     enum class Screen(val tab: Tab) {
         HOME(Tab.QUICK), SAVE_SLOTS(Tab.QUICK), LOAD_SLOTS(Tab.QUICK),
-        CUSTOMIZE(Tab.QUICK),
-        MENU(Tab.MENU), CONFIRM_EXIT(Tab.MENU),
+        CONFIRM_EXIT(Tab.QUICK),
         PERF(Tab.PERF),
     }
 
@@ -139,18 +167,46 @@ class BottomPanelState {
     val controllerHere = mutableStateOf(false)
     /** The controller focus is on the tab bar (D-pad up from the top row) rather than a tile. */
     val tabFocus = mutableStateOf(false)
+    /** The panel was last driven by touch: no controller highlight until the
+     *  controller is used here (a tap that hands it over must not light up
+     *  whatever tile the highlight happens to rest on). */
+    val touchMode = mutableStateOf(false)
     /** Controller highlight, an index into the current screen's tiles. */
     val focus = mutableIntStateOf(0)
     val paused = mutableStateOf(false)
     val quickSlot = mutableIntStateOf(1)
-    /** What the Quick tab shows, in catalogue order; the player picks them. */
+    /** What the Quick tab shows, in the player's order. */
     val quickActions = mutableStateOf(QuickAction.DEFAULTS)
+    /**
+     * Rearranging the Quick tab, as on a phone's home screen: entered by
+     * holding a tile (or Y), the tiles wiggle with a remove badge, a tray
+     * below offers the rest, and a drag moves a tile.  [holding]: the
+     * controller has picked up the focused tile, so the D-pad moves it.
+     */
+    val editing = mutableStateOf(false)
+    val holding = mutableStateOf(false)
+    /** A finger is moving a tile (keeps the editor's idle timeout off). */
+    val dragging = mutableStateOf(false)
     /** One-line summary shown under the Quick and Menu tabs. */
     val stats = mutableStateOf("")
     val perf = mutableStateOf(PerfSnapshot())
     val slots = mutableStateOf<List<SlotInfo>>(emptyList())
     val busy = mutableStateOf(false)
     val activeSlot = mutableStateOf<Int?>(null)
+    /** The controller's A press flashes the tile it pressed, as a tap does:
+     *  [pulseCount] changes on every press, for the tile at [pulseIndex] on
+     *  [pulseScreen]. */
+    val pulseScreen = mutableStateOf(Screen.HOME)
+    val pulseIndex = mutableIntStateOf(-1)
+    val pulseCount = mutableIntStateOf(0)
+    fun pulse(screen: Screen, index: Int) {
+        pulseScreen.value = screen; pulseIndex.intValue = index; pulseCount.intValue++
+    }
+    fun pulseFor(screen: Screen, index: Int) =
+        if (pulseScreen.value == screen && pulseIndex.intValue == index) pulseCount.intValue else 0
+
+    /** The slot just saved or loaded, shown with a tick until the panel goes back. */
+    val slotDone = mutableStateOf<Int?>(null)
     val status = mutableStateOf<String?>(null)
     val statusIsError = mutableStateOf(false)
 
@@ -168,10 +224,9 @@ class BottomPanelState {
 
     /** Tiles on the current screen; the highlight never lands past them. */
     fun tileCount(): Int = when (screen.value) {
-        Screen.HOME -> quickActions.value.size + 1          // + the Edit tile
-        Screen.CUSTOMIZE -> QuickAction.values().size
+        Screen.HOME -> quickActions.value.size +
+                       (if (editing.value) QuickAction.available(quickActions.value).size else 0)
         Screen.SAVE_SLOTS, Screen.LOAD_SLOTS -> slots.value.size
-        Screen.MENU -> MENU_TILES
         Screen.CONFIRM_EXIT -> 2
         Screen.PERF -> 0
     }
@@ -188,43 +243,36 @@ class BottomPanelState {
     companion object {
         const val COLUMNS = 4
 
-        /* Two rows of four on the Quick tab, one of them the Edit tile. */
-        const val MAX_QUICK_ACTIONS = 7
-
-        const val MENU_OVERLAY = 0
-        const val MENU_PERF = 1
-        const val MENU_BRIGHTNESS = 2
-        const val MENU_WIDESCREEN = 3
-        const val MENU_MAP_CONTROLS = 4
-        const val MENU_RECORD = 5
-        const val MENU_PLAY_RECORDING = 6
-        const val MENU_EXIT = 7
-        const val MENU_TILES = 8
+        /* Two rows of four on the Quick tab. */
+        const val MAX_QUICK_ACTIONS = 8
     }
 }
 
 /**
- * Everything the Quick tab can hold.  The first seven are the default set;
- * the rest duplicate Menu-tab items for players who want them one tap away.
- * Exit is deliberately not offered: it is the one action a stray tap must
- * not reach.
+ * Everything the Quick tab can hold, in the order the editor's tray offers
+ * them.  Exit asks for confirmation (a stray tap must not leave the game).
  */
 enum class QuickAction {
-    PAUSE, QUICK_SAVE, QUICK_LOAD, QUICK_SLOT, SAVE, LOAD, SCREENSHOT,
-    OVERLAY, PERF_OVERLAY, MAP_CONTROLS, RECORD, PLAY_RECORDING, BENCH_SAVE;
+    PAUSE, QUICK_SAVE, QUICK_LOAD, QUICK_SLOT, SAVE, LOAD, SCREENSHOT, EXIT,
+    BRIGHTNESS, WIDESCREEN, OVERLAY, PERF_OVERLAY, MAP_CONTROLS,
+    RECORD, PLAY_RECORDING, BENCH_SAVE;
 
     companion object {
-        val DEFAULTS = listOf(PAUSE, QUICK_SAVE, QUICK_LOAD, QUICK_SLOT, SAVE, LOAD, SCREENSHOT)
+        val DEFAULTS = listOf(PAUSE, QUICK_SAVE, QUICK_LOAD, QUICK_SLOT, SAVE, LOAD, SCREENSHOT, EXIT)
 
-        /** Stored as a comma list of names; unknown names are skipped, so a
-         *  renamed action never breaks the rest of the set. */
+        /** Stored as a comma list of names in the player's order; unknown
+         *  names and repeats are skipped, so a renamed action never breaks
+         *  the rest of the set. */
         fun decode(s: String?): List<QuickAction> {
             if (s == null) return DEFAULTS
-            val set = s.split(',').mapNotNull { n -> values().firstOrNull { it.name == n } }.toSet()
-            return values().filter { it in set }
+            return s.split(',').mapNotNull { n -> values().firstOrNull { it.name == n } }
+                .distinct().take(BottomPanelState.MAX_QUICK_ACTIONS)
         }
 
         fun encode(list: List<QuickAction>) = list.joinToString(",") { it.name }
+
+        /** What the editor's tray offers: everything not on the tab. */
+        fun available(chosen: List<QuickAction>) = values().filter { it !in chosen }
     }
 }
 
@@ -232,18 +280,19 @@ enum class QuickAction {
 interface BottomPanelActions {
     fun onSelectTab(tab: BottomPanelState.Tab)
     fun onQuickAction(action: QuickAction)
-    /** Open the Quick-tab editor. */
-    fun onCustomize()
-    /** In the editor: add or remove one action. */
+    /** Start or finish rearranging the Quick tab. */
+    fun onEditQuick(editing: Boolean)
+    /** In the editor: add (at the end) or remove one action. */
     fun onToggleQuickAction(action: QuickAction)
+    /** In the editor: move the action at [from] to position [to]. */
+    fun onMoveQuickAction(from: Int, to: Int)
     fun onSlot(number: Int)
     fun onBackToHome()
     fun onToggleController()
     /** Any touch on the panel.  True when it only woke the panel, in which
      *  case the gesture is swallowed rather than pressing whatever is under it. */
     fun onPanelTouched(): Boolean
-    fun onMenuTile(index: Int)
-    /** From the exit confirmation: leave, or go back to the menu. */
+    /** From the exit confirmation: leave, or go back to the Quick tab. */
     fun onConfirmExit(exit: Boolean)
 }
 
@@ -271,6 +320,13 @@ class BottomScreenPresentation(
             decor.setViewTreeSavedStateRegistryOwner(activity)
         }
         setContentView(ComposeView(context).apply {
+            /* No view focus in this window.  After a touch it is in touch
+             * mode, and Android spends the first D-pad press on leaving touch
+             * mode by focusing a view -- the press never arrived.  Keys reach
+             * the activity through dispatchKeyEvent below, which needs no
+             * focus; with nothing focusable, Android passes the press on. */
+            isFocusable = false
+            descendantFocusability = android.view.ViewGroup.FOCUS_BLOCK_DESCENDANTS
             setContent { XemuTheme { BottomPanel(state, actions) } }
         })
     }
@@ -357,7 +413,9 @@ private fun BottomPanel(state: BottomPanelState, actions: BottomPanelActions) {
             if (state.xboxLive.value.isNotEmpty()) {
                 XboxLiveLine(state.xboxLive.value)
             }
-            TabRow(
+            if (state.editing.value) {
+                EditHeader(state, actions)
+            } else TabRow(
                 selectedTabIndex = pager.currentPage,
                 containerColor = scheme.background,
                 modifier = Modifier.padding(top = 4.dp),
@@ -380,6 +438,7 @@ private fun BottomPanel(state: BottomPanelState, actions: BottomPanelActions) {
 
             HorizontalPager(
                 state = pager,
+                userScrollEnabled = !state.editing.value,   /* a drag moves a tile instead */
                 verticalAlignment = Alignment.Top,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             ) { page ->
@@ -389,14 +448,13 @@ private fun BottomPanel(state: BottomPanelState, actions: BottomPanelActions) {
                 val screen = if (tab == state.screen.value.tab) state.screen.value
                              else when (tab) {
                                  BottomPanelState.Tab.QUICK -> BottomPanelState.Screen.HOME
-                                 BottomPanelState.Tab.MENU -> BottomPanelState.Screen.MENU
                                  BottomPanelState.Tab.PERF -> BottomPanelState.Screen.PERF
                              }
                 Column(modifier = Modifier.fillMaxSize()) {
                     when (screen) {
-                        BottomPanelState.Screen.HOME -> HomeGrid(state, actions)
-                        BottomPanelState.Screen.CUSTOMIZE -> CustomizeGrid(state, actions)
-                        BottomPanelState.Screen.MENU -> MenuGrid(state, actions)
+                        BottomPanelState.Screen.HOME ->
+                            if (state.editing.value) EditQuick(state, actions)
+                            else HomeGrid(state, actions)
                         BottomPanelState.Screen.CONFIRM_EXIT -> ConfirmExit(state, actions)
                         BottomPanelState.Screen.PERF -> PerfView(state.perf.value)
                         else -> SlotGrid(state, actions)
@@ -404,10 +462,10 @@ private fun BottomPanel(state: BottomPanelState, actions: BottomPanelActions) {
                 }
             }
 
-            StatusLine(state)
+            StatusLine(state, hidden = state.editing.value)
             if (here) {
                 ControllerHints(state)
-            } else if (pager.currentPage != BottomPanelState.Tab.PERF.ordinal) {
+            } else if (pager.currentPage != BottomPanelState.Tab.PERF.ordinal && !state.editing.value) {
                 /* The Performance tab shows all of it; elsewhere, the summary. */
                 Text(
                     state.stats.value,
@@ -425,7 +483,7 @@ private fun BottomPanel(state: BottomPanelState, actions: BottomPanelActions) {
  * ("Loading slot 3\u2026"), until its result replaces it.
  */
 @Composable
-private fun StatusLine(state: BottomPanelState) {
+private fun StatusLine(state: BottomPanelState, hidden: Boolean = false) {
     val scheme = MaterialTheme.colorScheme
     val text = state.status.value
     val busy = state.busy.value
@@ -442,21 +500,35 @@ private fun StatusLine(state: BottomPanelState) {
         text ?: " ",
         style = MaterialTheme.typography.bodyMedium,
         color = if (state.statusIsError.value) scheme.error else scheme.onBackground,
-        modifier = Modifier.alpha(alpha),
+        modifier = Modifier.alpha(if (hidden) 0f else alpha),
     )
 }
 
-/** Console-style hints while the controller drives the panel: A, B, and the bumpers for tabs. */
+/**
+ * Console-style hints while the controller drives the panel: A, B, the
+ * bumpers for tabs and Y to rearrange; in the editor, what A does where the
+ * highlight is.
+ */
 @Composable
 private fun ControllerHints(state: BottomPanelState) {
     val scheme = MaterialTheme.colorScheme
     val dim = scheme.onBackground.copy(alpha = 0.75f)
+    val hints: List<Pair<List<String>, String>> = when {
+        !state.editing.value -> buildList {
+            add(listOf("A") to "Choose"); add(listOf("B") to "Back")
+            add(listOf("L1", "R1") to "Tabs")
+            if (state.screen.value == BottomPanelState.Screen.HOME) add(listOf("Y") to "Rearrange")
+        }
+        state.holding.value -> listOf(listOf("D-pad") to "Move", listOf("A") to "Drop")
+        state.focus.intValue < state.quickActions.value.size ->
+            listOf(listOf("A") to "Pick up", listOf("X") to "Remove", listOf("Y") to "Done")
+        else -> listOf(listOf("A") to "Add", listOf("Y") to "Done")
+    }
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(top = 2.dp)) {
-        KeyChips(listOf("A")); Text(" Choose", style = MaterialTheme.typography.labelMedium, color = dim)
-        Spacer(Modifier.width(16.dp))
-        KeyChips(listOf("B")); Text(" Back", style = MaterialTheme.typography.labelMedium, color = dim)
-        Spacer(Modifier.width(16.dp))
-        KeyChips(listOf("L1", "R1")); Text(" Tabs", style = MaterialTheme.typography.labelMedium, color = dim)
+        hints.forEachIndexed { i, (keys, label) ->
+            if (i > 0) Spacer(Modifier.width(16.dp))
+            KeyChips(keys); Text(" $label", style = MaterialTheme.typography.labelMedium, color = dim)
+        }
     }
 }
 
@@ -529,10 +601,13 @@ private fun quickLabel(state: BottomPanelState, a: QuickAction): String {
         QuickAction.PAUSE -> if (state.paused.value) "Resume" else "Pause"
         QuickAction.QUICK_SAVE -> "Quick save\nslot $slot"
         QuickAction.QUICK_LOAD -> "Quick load\nslot $slot"
-        QuickAction.QUICK_SLOT -> "Quick slot\n$slot  ▸"
-        QuickAction.SAVE -> "Save…"
-        QuickAction.LOAD -> "Load…"
+        QuickAction.QUICK_SLOT -> "Quick slot\n$slot  \u25b8"
+        QuickAction.SAVE -> "Save\u2026"
+        QuickAction.LOAD -> "Load\u2026"
         QuickAction.SCREENSHOT -> "Screenshot"
+        QuickAction.EXIT -> state.exitLabel.value
+        QuickAction.BRIGHTNESS -> "Brightness\n${state.brightnessLabel.value}"
+        QuickAction.WIDESCREEN -> "Aspect ratio\n${state.widescreenLabel.value}"
         QuickAction.OVERLAY -> "Touch controls\n${state.overlayLabel.value}"
         QuickAction.PERF_OVERLAY -> "Performance\n${state.perfLabel.value}"
         QuickAction.MAP_CONTROLS -> "Map controls"
@@ -542,69 +617,190 @@ private fun quickLabel(state: BottomPanelState, a: QuickAction): String {
     }
 }
 
-/** The player's chosen actions, then the Edit tile that changes them. */
+private fun quickEnabled(state: BottomPanelState, a: QuickAction) =
+    !state.busy.value && !(a == QuickAction.RECORD && state.recordingBusy.value)
+
+/** The player's actions.  Holding any tile starts rearranging them. */
 @Composable
 private fun HomeGrid(state: BottomPanelState, actions: BottomPanelActions) {
     val chosen = state.quickActions.value
+    if (chosen.isEmpty()) {
+        /* Everything removed: nothing left to hold, so offer the way back. */
+        TextButton(onClick = { actions.onEditQuick(true) }) { Text("Add quick actions") }
+        return
+    }
     TileGrid(
-        count = chosen.size + 1,
+        count = chosen.size,
         focus = focusFor(state, BottomPanelState.Screen.HOME),
     ) { index, focused ->
-        if (index == chosen.size) {
-            PanelTile(
-                label = "Edit",
-                icon = R.drawable.ic_panel_edit,
-                focused = focused,
-                enabled = !state.busy.value,
-                onClick = actions::onCustomize,
-            )
-        } else {
-            val a = chosen[index]
-            PanelTile(
-                label = quickLabel(state, a),
-                focused = focused,
-                enabled = !state.busy.value &&
-                          !(a == QuickAction.RECORD && state.recordingBusy.value),
-                onClick = { actions.onQuickAction(a) },
-            )
-        }
-    }
-}
-
-/**
- * Pick what the Quick tab holds: every action, the chosen ones lit.  Tiles
- * are shorter here so all eleven fit in three rows without scrolling.
- */
-@Composable
-private fun CustomizeGrid(state: BottomPanelState, actions: BottomPanelActions) {
-    val chosen = state.quickActions.value
-    SubScreenHeader(
-        "Quick actions  ${chosen.size}/${BottomPanelState.MAX_QUICK_ACTIONS}",
-        backLabel = "Done",
-        onBack = actions::onBackToHome,
-    )
-    val all = QuickAction.values()
-    TileGrid(
-        count = all.size,
-        focus = focusFor(state, BottomPanelState.Screen.CUSTOMIZE),
-        tileHeight = 72.dp,
-    ) { index, focused ->
-        val a = all[index]
-        val on = a in chosen
+        val a = chosen[index]
         PanelTile(
-            label = quickLabel(state, a).replace('\n', ' '),
+            label = quickLabel(state, a),
             focused = focused,
-            enabled = true,
-            active = on,
-            dim = !on,
-            onClick = { actions.onToggleQuickAction(a) },
+            enabled = quickEnabled(state, a),
+            onClick = { actions.onQuickAction(a) },
+            onLongClick = { actions.onEditQuick(true) },
+            pulse = state.pulseFor(BottomPanelState.Screen.HOME, index),
         )
     }
 }
 
+/** Replaces the tab bar while rearranging. */
+@Composable
+private fun EditHeader(state: BottomPanelState, actions: BottomPanelActions) {
+    Row(verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth().padding(top = 4.dp, start = 4.dp)) {
+        Text(
+            "Drag to rearrange",
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.weight(1f),
+        )
+        FilledTonalButton(onClick = { actions.onEditQuick(false) }) { Text("Done") }
+    }
+}
+
+/**
+ * Rearranging the Quick tab, the way a phone's home screen does it: the
+ * tiles wiggle, each has a remove badge, and a drag moves one -- the others
+ * slide out of its way as it passes over their places.  Below, a tray of
+ * everything not on the tab; a tap adds one at the end.
+ *
+ * The controller works the same grid: the highlight runs over the tiles and
+ * on into the tray (see EmulationActivity.editNav).
+ */
+@Composable
+private fun EditQuick(state: BottomPanelState, actions: BottomPanelActions) {
+    val chosen = state.quickActions.value
+    val tray = QuickAction.available(chosen)
+    val focus = focusFor(state, BottomPanelState.Screen.HOME)
+    val cols = BottomPanelState.COLUMNS
+    val gap = 10.dp
+    val tileHeight = 88.dp
+    val rows = BottomPanelState.MAX_QUICK_ACTIONS / cols
+    val density = LocalDensity.current
+
+    val wiggle = rememberInfiniteTransition(label = "wiggle")
+    val angle by wiggle.animateFloat(
+        initialValue = -1.2f, targetValue = 1.2f,
+        animationSpec = infiniteRepeatable(tween(140), RepeatMode.Reverse), label = "angle",
+    )
+
+    /* Room for the remove badges, which sit over the tiles' corners. */
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth().padding(start = 8.dp, top = 8.dp)) {
+        val tileWidth = (maxWidth - gap * (cols - 1)) / cols
+        val wPx = with(density) { tileWidth.toPx() }
+        val hPx = with(density) { tileHeight.toPx() }
+        val gPx = with(density) { gap.toPx() }
+        fun slot(i: Int) = Offset((i % cols) * (wPx + gPx), (i / cols) * (hPx + gPx))
+
+        var dragged by remember { mutableStateOf<QuickAction?>(null) }
+        var dragPos by remember { mutableStateOf(Offset.Zero) }
+
+        Box(Modifier.fillMaxWidth().height(tileHeight * rows + gap * (rows - 1))) {
+            chosen.forEachIndexed { index, a ->
+                key(a) {
+                    val isDragged = dragged == a
+                    val lifted = isDragged || (state.holding.value && index == focus)
+                    val settled by animateOffsetAsState(slot(index), tween(180), label = "slot")
+                    val pos = if (isDragged) dragPos else settled
+                    val phase = if (index % 2 == 0) 1f else -1f
+                    Box(
+                        Modifier
+                            .offset { IntOffset(pos.x.roundToInt(), pos.y.roundToInt()) }
+                            .size(tileWidth, tileHeight)
+                            .zIndex(if (lifted) 1f else 0f)
+                            .graphicsLayer {
+                                rotationZ = if (lifted) 0f else angle * phase
+                                val sc = if (lifted) 1.08f else 1f
+                                scaleX = sc; scaleY = sc
+                            }
+                            .pointerInput(a) {
+                                detectDragGestures(
+                                    onDragStart = {
+                                        state.dragging.value = true
+                                        dragged = a
+                                        dragPos = slot(state.quickActions.value.indexOf(a))
+                                    },
+                                    onDrag = { change, delta ->
+                                        change.consume()
+                                        dragPos += delta
+                                        val now = state.quickActions.value
+                                        val c = dragPos + Offset(wPx / 2, hPx / 2)
+                                        val col = (c.x / (wPx + gPx)).toInt().coerceIn(0, cols - 1)
+                                        val row = (c.y / (hPx + gPx)).toInt().coerceIn(0, rows - 1)
+                                        val to = (row * cols + col).coerceAtMost(now.size - 1)
+                                        val from = now.indexOf(a)
+                                        if (from >= 0 && to != from) actions.onMoveQuickAction(from, to)
+                                    },
+                                    onDragEnd = { dragged = null; state.dragging.value = false },
+                                    onDragCancel = { dragged = null; state.dragging.value = false },
+                                )
+                            },
+                    ) {
+                        PanelTile(
+                            label = quickLabel(state, a),
+                            focused = index == focus,
+                            enabled = true,
+                            onClick = null,
+                        )
+                        RemoveBadge(Modifier.align(Alignment.TopStart)) {
+                            actions.onToggleQuickAction(a)
+                        }
+                    }
+                }
+            }
+        }
+
+        Column(Modifier.padding(top = tileHeight * rows + gap * rows)) {
+            Text(
+                if (tray.isEmpty()) "Everything is on the tab"
+                else "Add  \u00b7  ${chosen.size} of ${BottomPanelState.MAX_QUICK_ACTIONS}",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
+                modifier = Modifier.padding(bottom = 6.dp),
+            )
+            val row = rememberLazyListState()
+            val trayFocus = if (focus >= chosen.size) focus - chosen.size else -1
+            LaunchedEffect(trayFocus) { if (trayFocus >= 0) row.animateScrollToItem(trayFocus) }
+            LazyRow(state = row, horizontalArrangement = Arrangement.spacedBy(gap)) {
+                items(tray.size, key = { tray[it].name }) { i ->
+                    val a = tray[i]
+                    Box(Modifier.size(tileWidth, 64.dp)) {
+                        PanelTile(
+                            label = "+  " + quickLabel(state, a).replace('\n', ' '),
+                            focused = i == trayFocus,
+                            enabled = true,
+                            dim = chosen.size >= BottomPanelState.MAX_QUICK_ACTIONS,
+                            onClick = { actions.onToggleQuickAction(a) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RemoveBadge(modifier: Modifier, onClick: () -> Unit) {
+    Surface(
+        onClick = onClick,
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.error,
+        modifier = modifier.offset(x = (-8).dp, y = (-8).dp).size(24.dp),
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Text("\u2212", color = MaterialTheme.colorScheme.onError,
+                 style = MaterialTheme.typography.titleMedium)
+        }
+    }
+}
+
+
 /** The highlight is shown only on the screen the controller is actually on. */
 private fun focusFor(state: BottomPanelState, screen: BottomPanelState.Screen): Int =
-    if (state.controllerHere.value && !state.tabFocus.value && state.screen.value == screen) state.focus.intValue
+    if (state.controllerHere.value && !state.touchMode.value && !state.tabFocus.value &&
+        state.screen.value == screen) state.focus.intValue
     else -1
 
 @Composable
@@ -619,8 +815,14 @@ private fun SlotGrid(state: BottomPanelState, actions: BottomPanelActions) {
     ) { index, focused ->
         val s = slots[index]
         val usable = isSave || s.occupied
+        val working = state.busy.value && state.activeSlot.value == s.number
+        val done = state.slotDone.value == s.number
         PanelTile(
             label = "Slot ${s.number}\n" + when {
+                done && isSave                -> "\u2713 Saved"
+                done                          -> "\u2713 Loaded"
+                working && isSave             -> "Saving\u2026"
+                working                       -> "Loading\u2026"
                 !s.occupied                   -> "Empty"
                 s.savedAt != null && isSave   -> "Overwrite\n" + slotAge(s.savedAt)
                 s.savedAt != null             -> slotAge(s.savedAt)
@@ -629,10 +831,11 @@ private fun SlotGrid(state: BottomPanelState, actions: BottomPanelActions) {
             },
             image = rememberSlotThumb(s),
             focused = focused,
-            active = state.activeSlot.value == s.number,
-            enabled = usable && !state.busy.value,
+            active = state.activeSlot.value == s.number || done,
+            enabled = usable && !state.busy.value && state.slotDone.value == null,
             dim = !usable,
             onClick = { actions.onSlot(s.number) },
+            pulse = state.pulseFor(state.screen.value, index),
         )
     }
 }
@@ -642,50 +845,22 @@ private fun SlotGrid(state: BottomPanelState, actions: BottomPanelActions) {
 private fun SubScreenHeader(
     title: String,
     enabled: Boolean = true,
-    backLabel: String = "Back",
     onBack: () -> Unit,
 ) {
+    /* Back at the top left, as an arrow -- where Android (and Boxxy's own
+     * Settings) put it; a "Back" word at the right did not read as a button. */
     Row(verticalAlignment = Alignment.CenterVertically) {
+        IconButton(onClick = onBack, enabled = enabled) {
+            Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Back")
+        }
         Text(
             title,
             style = MaterialTheme.typography.titleMedium,
             color = MaterialTheme.colorScheme.primary,
             modifier = Modifier.weight(1f),
         )
-        TextButton(onClick = onBack, enabled = enabled) { Text(backLabel) }
     }
     Spacer(Modifier.height(4.dp))
-}
-
-/**
- * The in-game menu, on the lower screen so opening it no longer covers the
- * game.  Save and load live on the Quick tab; this holds the rest of what the
- * top-screen menu offers.
- */
-@Composable
-private fun MenuGrid(state: BottomPanelState, actions: BottomPanelActions) {
-    val labels = listOf(
-        "Touch controls\n${state.overlayLabel.value}",
-        "Performance\n${state.perfLabel.value}",
-        "Brightness\n${state.brightnessLabel.value}",
-        "Aspect ratio\n${state.widescreenLabel.value}",
-        "Map controls",
-        state.recordingLabel.value,
-        "Play recording",
-        state.exitLabel.value,
-    )
-    TileGrid(
-        count = labels.size,
-        focus = focusFor(state, BottomPanelState.Screen.MENU),
-    ) { index, focused ->
-        PanelTile(
-            label = labels[index],
-            focused = focused,
-            enabled = !(index == BottomPanelState.MENU_RECORD &&
-                        state.recordingBusy.value),
-            onClick = { actions.onMenuTile(index) },
-        )
-    }
 }
 
 @Composable
@@ -706,6 +881,7 @@ private fun ConfirmExit(state: BottomPanelState, actions: BottomPanelActions) {
             focused = focused,
             enabled = true,
             onClick = { actions.onConfirmExit(index == 0) },
+            pulse = state.pulseFor(BottomPanelState.Screen.CONFIRM_EXIT, index),
         )
     }
 }
@@ -812,23 +988,51 @@ private fun TileGrid(
     }
 }
 
+/** [onClick] null: a tile that only shows (the editor handles touches itself). */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PanelTile(
     label: String,
     focused: Boolean,
     enabled: Boolean,
-    onClick: () -> Unit,
+    onClick: (() -> Unit)?,
     active: Boolean = false,
+    onLongClick: (() -> Unit)? = null,
     dim: Boolean = false,
     @DrawableRes icon: Int? = null,
     /** Fills the tile behind the label, under a scrim so the text reads. */
     image: ImageBitmap? = null,
+    /** Changes when the controller presses this tile: play the press pulse. */
+    pulse: Int = 0,
 ) {
     val scheme = MaterialTheme.colorScheme
+    val shape = MaterialTheme.shapes.medium
+    /* A press sinks the tile a little and ticks the haptics, so a tap is
+     * felt, not only read in the status line afterwards. */
+    val view = LocalView.current
+    val press = remember { MutableInteractionSource() }
+    val pressed by press.collectIsPressedAsState()
+    val sink by animateFloatAsState(if (pressed) 0.94f else 1f, tween(90), label = "press")
+    /* The pulse: however short the tap, the tile dips once and flashes the
+     * accent colour, all over in ~250 ms -- the held-down sink alone was over
+     * before a quick tap could show it.  No spring: a bounce read as slow. */
+    val flash = remember { Animatable(0f) }
+    val bump = remember { Animatable(1f) }
+    val scope = rememberCoroutineScope()
+    fun playPulse() {
+        scope.launch {
+            launch {
+                bump.snapTo(0.94f)
+                bump.animateTo(1f, tween(160))
+            }
+            flash.snapTo(1f)
+            flash.animateTo(0f, tween(250))
+        }
+    }
+    var seenPulse by remember { mutableIntStateOf(pulse) }
+    LaunchedEffect(pulse) { if (pulse != seenPulse) { seenPulse = pulse; playPulse() } }
     Surface(
-        onClick = onClick,
-        enabled = enabled,
-        shape = MaterialTheme.shapes.medium,
+        shape = shape,
         color = when {
             active  -> scheme.primary.copy(alpha = 0.30f)
             focused -> scheme.primary.copy(alpha = 0.16f)
@@ -838,10 +1042,31 @@ private fun PanelTile(
          * the "active" fill of a slot that is being written. */
         border = when {
             focused -> BorderStroke(3.dp, scheme.primary)
+            /* The fill is hidden under a slot's picture; the border is not. */
+            active  -> BorderStroke(2.dp, scheme.primary)
             dim     -> BorderStroke(1.dp, scheme.outline.copy(alpha = 0.2f))
+            flash.value > 0.02f -> BorderStroke(2.dp, scheme.primary.copy(alpha = flash.value))
             else    -> BorderStroke(1.dp, scheme.outline.copy(alpha = 0.5f))
         },
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize()
+            .graphicsLayer { val k = sink * bump.value; scaleX = k; scaleY = k }
+            .clip(shape).then(
+            if (onClick != null)
+                Modifier.combinedClickable(
+                    interactionSource = press,
+                    indication = LocalIndication.current,
+                    enabled = enabled,
+                    onClick = {
+                        view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                        playPulse()
+                        onClick()
+                    },
+                    onLongClick = onLongClick?.let { lc -> {
+                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        lc()
+                    } },
+                )
+            else Modifier),
     ) {
         if (image != null) {
             Box(Modifier.fillMaxSize()) {
@@ -849,6 +1074,9 @@ private fun PanelTile(
                       alpha = if (dim) 0.4f else 1f, modifier = Modifier.fillMaxSize())
                 Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f)))
             }
+        }
+        if (flash.value > 0f) {
+            Box(Modifier.fillMaxSize().background(scheme.primary.copy(alpha = 0.40f * flash.value)))
         }
         Column(
             verticalArrangement = Arrangement.Center,
