@@ -20,6 +20,7 @@
 #include "qemu/osdep.h"
 #include "qemu/main-loop.h"
 #include "block/aio.h"
+#include "qemu/timer.h"
 #include "system/block-backend.h"
 #include <android/log.h>
 #include <pthread.h>
@@ -295,7 +296,17 @@ static bool printable(const uint8_t *p, size_t n)
     return i > 0 && i < n;
 }
 
-/* On the main loop (the block layer's home); scheduled by the status poll. */
+/*
+ * On the main loop (the block layer's home); scheduled by the status poll.
+ *
+ * Runs from a main-loop timer, not a bottom half.  A bottom half also runs
+ * inside any aio_poll() -- including the one a snapshot load makes while it
+ * flushes the qcow2 image (qcow2_update_snapshot_refcount -> bdrv_flush).
+ * This synchronous read then polled from inside that flush and the two
+ * waited on each other for ever: Quick resume stuck on a black screen at
+ * 0 fps (2026-12-15, backtrace in FINDINGS CY).  Main-loop timers run only
+ * from main_loop_wait(), never nested in another block operation.
+ */
 static void read_accounts(void *opaque)
 {
     uint8_t buf[12 + MAX_ACCOUNTS * ACCOUNT_SIZE];
@@ -325,12 +336,17 @@ static void read_accounts(void *opaque)
     pthread_mutex_unlock(&g_lock);
 }
 
+static QEMUTimer *g_read_timer;
+
 static void schedule_account_read(void)
 {
     /* Caller holds g_lock. */
     if (!g_read_pending) {
         g_read_pending = true;
-        aio_bh_schedule_oneshot(qemu_get_aio_context(), read_accounts, NULL);
+        if (!g_read_timer) {
+            g_read_timer = timer_new_ms(QEMU_CLOCK_REALTIME, read_accounts, NULL);
+        }
+        timer_mod(g_read_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME));
     }
 }
 

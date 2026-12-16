@@ -5620,3 +5620,34 @@ process, prop re-read between runs: on 0.1 / 0.1, off 4.8-4.9 / 4.8-4.9
 picture unchanged.  `debug.xemu.vp_offset=0` turns it off.  It moves every
 upscaled draw by up to 0.42 Xbox px, so check other games at >1x.
 
+
+## CY. QUICK RESUME HUNG ON A BLACK SCREEN: THE XBOX LIVE ACCOUNT READ DEADLOCKED INSIDE THE SNAPSHOT LOAD (2026-12-15)
+
+Symptom: Resume on Halo, black top screen, 0 fps for minutes; nothing
+logged after the VM stopped for the load.  Not a crash and not slow I/O.
+
+How it was found: `debuggerd` needs root, so attach a debugger instead (the
+app is debuggable): copy the NDK's `lldb-server` into the app dir with
+`run-as`, start `lldb-server platform --listen unix-abstract:///com.boxxy/dbg.sock
+--server` under `run-as`, then Xcode's `lldb` (the NDK's needs a missing
+libpython3.11): `platform select remote-android`, `platform connect
+unix-abstract-connect://<serial>/com.boxxy/dbg.sock`, `settings set
+target.exec-search-paths <cxx obj dir>`, `process attach -p <pid>`,
+`thread backtrace all`, `process detach`.
+
+Backtrace (qemu_main): main_thread_bh -> xemu_fast_load ->
+bdrv_snapshot_goto -> qcow2_snapshot_goto -> qcow2_update_snapshot_refcount
+-> bdrv_flush -> bdrv_poll_co -> aio_poll -> aio_bh_poll -> **read_accounts**
+(xemu_xboxlive.c) -> blk_pread -> bdrv_poll_co -> aio_poll, for ever.  The
+loading thread waits on g_main_done, the vCPU and vblank thread on the BQL /
+main-loop lock.
+
+Cause: the Insignia status poll scheduled the account read (a synchronous
+blk_pread of the HDD's account table) as a bottom half.  Bottom halves run
+inside any aio_poll, so it ran nested in the load's flush, and each waited on
+the other.  Timing-dependent: only when the poll's read lands in the ~0.2 s
+load.
+
+Fix: run it from a QEMU_CLOCK_REALTIME main-loop timer, which runs only from
+main_loop_wait(), never nested in another block operation.  Rule for the
+port: never do synchronous block I/O from a bottom half.
