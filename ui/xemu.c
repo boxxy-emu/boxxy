@@ -835,6 +835,10 @@ bool xemu_android_load_state(const char *name)
     state_seq_lock();
     bool ok = dispatch_main_op(MAIN_OP_LOAD, name);
     qemu_mutex_unlock(&g_state_seq);
+    if (ok) {
+        /* The state brought back the EEPROM as it was when it was made. */
+        xemu_android_reapply_widescreen();
+    }
     return ok;
 }
 
