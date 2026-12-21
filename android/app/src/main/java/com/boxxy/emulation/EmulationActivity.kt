@@ -1087,6 +1087,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
 
     override fun onDestroy() {
         super.onDestroy()
+        modRunner.stop()
         NativeInterface.flushBlockDevices()
         isoPfd?.close()
     }
@@ -1873,7 +1874,11 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
             driverDir,
             driverName
         )
+        modRunner.start()
     }
+
+    /** The game's enabled mods, applied to its memory while it runs. */
+    private val modRunner by lazy { com.boxxy.mods.ModRunner(com.boxxy.mods.Mods.enabledFor(this, gameSettingsKey)) }
 
     private var insigniaDns: com.boxxy.xboxlive.InsigniaDns? = null
 

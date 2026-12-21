@@ -168,6 +168,19 @@ bool xemu_android_save_state(const char *name);
 bool xemu_android_load_state(const char *name);
 /* Diagnostics (debuggable builds): copy guest physical memory to a buffer. */
 void xemu_android_debug_read_phys(uint64_t addr, void *buf, uint64_t len);
+/* Game mods: write [bytes] at guest virtual address [va] if [expect] is there
+ * (see xemu_android.c).  [current_out], if given, gets what was there (len). */
+enum {
+    XEMU_PATCH_APPLIED = 0,      /* written */
+    XEMU_PATCH_ALREADY = 1,      /* the patched bytes were already there */
+    XEMU_PATCH_READY = 2,        /* check_only: the expected bytes are there */
+    XEMU_PATCH_MISMATCH = 3,     /* something else is there: not loaded yet, or another version */
+    XEMU_PATCH_UNMAPPED = -1,    /* no page there (yet) */
+    XEMU_PATCH_UNAVAILABLE = -2, /* no machine */
+    XEMU_PATCH_BUSY = -3,        /* the vCPU did not get to it in time */
+};
+int xemu_android_patch_guest(uint64_t va, const uint8_t *expect, const uint8_t *bytes,
+                             uint32_t len, bool check_only, uint8_t *current_out);
 bool xemu_android_delete_state(const char *name);
 void xemu_android_prune_states(void);
 const char *xemu_android_last_state_error(void);

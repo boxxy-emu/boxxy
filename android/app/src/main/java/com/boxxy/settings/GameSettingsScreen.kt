@@ -10,6 +10,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import com.boxxy.emulation.GameSettings
+import com.boxxy.mods.Mods
+import androidx.compose.ui.Alignment
 
 /**
  * Per-game settings (A4).  Each row is "Default" -- the global setting,
@@ -71,11 +73,39 @@ fun GameSettingsScreen(navController: NavController, gameKey: String, gameName: 
                     }
                 }
             }
+            ModsSection(gameKey)
             OutlinedButton(
                 onClick = { GameSettings.clearAll(context, gameKey); version++ },
                 enabled = remember(version) { GameSettings.overrideCount(context, gameKey) > 0 },
             ) { Text("Reset to defaults") }
             Spacer(Modifier.height(8.dp))
+        }
+    }
+}
+
+/** The game's mods (com.boxxy.mods), each with a switch.  Shown only if it has any. */
+@Composable
+private fun ModsSection(gameKey: String) {
+    val context = LocalContext.current
+    val mods = remember(gameKey) { Mods.forGame(context, gameKey) }
+    if (mods.isEmpty()) return
+    SettingsSectionLabel("Mods")
+    OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            mods.forEach { mod ->
+                var on by remember(mod.id) { mutableStateOf(Mods.isEnabled(context, mod)) }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(mod.name, style = MaterialTheme.typography.bodyMedium)
+                        val sub = listOfNotNull(mod.description.takeIf { it.isNotBlank() },
+                                                mod.author.takeIf { it.isNotBlank() }?.let { "By $it" })
+                        if (sub.isNotEmpty()) Text(sub.joinToString("\n"),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Switch(checked = on, onCheckedChange = { on = it; Mods.setEnabled(context, mod, it) })
+                }
+            }
         }
     }
 }
