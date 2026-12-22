@@ -15,7 +15,9 @@ import java.io.File
  *     {
  *       "id": "halo-widescreen",
  *       "title": "4d530004",                  // title ID, hex
+ *       "game": "Halo: Combat Evolved",       // for the Mods list
  *       "name": "Widescreen",
+ *       "aspect": "16:9",                     // optional: show the game at 16:9 while on
  *       "description": "…",
  *       "author": "…",
  *       "patches": [
@@ -27,18 +29,25 @@ import java.io.File
  *
  * A patch is written only where the original bytes are found, so a mod made
  * for another version of the game -- or memory that does not hold the game
- * yet -- is left alone.
+ * yet -- is left alone.  A mod switched off is taken back out where its
+ * patched bytes are found: save states keep the memory they were made with.
  */
 class Mod(
     val id: String,
     /** The per-game settings key ("t" + title ID), as GameSettings keys games. */
     val gameKey: String,
+    /** The game's name, for the Mods list (the title ID if the mod has none). */
+    val game: String,
     val name: String,
     val description: String,
     val author: String,
     val patches: List<Patch>,
     val builtIn: Boolean,
-)
+    /** "16:9" if the game should be shown at 16:9 while the mod is on. */
+    val aspect: String?,
+) {
+    val wide get() = aspect == "16:9"
+}
 
 class Patch(val address: Long, val original: ByteArray, val patched: ByteArray)
 
@@ -79,6 +88,9 @@ object Mods {
     fun enabledFor(context: Context, gameKey: String): List<Mod> =
         forGame(context, gameKey).filter { isEnabled(context, it) }
 
+    /** Whether any mod on for [gameKey] asks for the game to be shown at 16:9. */
+    fun wantsWide(context: Context, gameKey: String): Boolean = enabledFor(context, gameKey).any { it.wide }
+
     private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     private fun parse(text: String, file: String, builtIn: Boolean): Mod? = try {
@@ -95,8 +107,9 @@ object Mods {
         require(patches.isNotEmpty()) { "no patches" }
         val title = o.getString("title").removePrefix("0x").lowercase()
         require(title.length == 8 && title.all { it in "0123456789abcdef" }) { "title must be 8 hex digits" }
-        Mod(o.getString("id"), "t$title", o.getString("name"), o.optString("description"),
-            o.optString("author"), patches, builtIn)
+        Mod(o.getString("id"), "t$title", o.optString("game").ifBlank { title.uppercase() },
+            o.getString("name"), o.optString("description"), o.optString("author"), patches, builtIn,
+            o.optString("aspect").takeIf { it == "16:9" })
     } catch (e: Exception) {
         Log.w(TAG, "$file: not a valid mod: ${e.message}"); null
     }

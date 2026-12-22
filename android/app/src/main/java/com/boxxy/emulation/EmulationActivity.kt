@@ -1878,7 +1878,18 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
     }
 
     /** The game's enabled mods, applied to its memory while it runs. */
-    private val modRunner by lazy { com.boxxy.mods.ModRunner(com.boxxy.mods.Mods.enabledFor(this, gameSettingsKey)) }
+    private val modRunner by lazy {
+        val all = com.boxxy.mods.Mods.forGame(this, gameSettingsKey)
+        val on = all.filter { com.boxxy.mods.Mods.isEnabled(this, it) }
+        com.boxxy.mods.ModRunner(on, all - on.toSet())
+    }
+
+    /** A mod on for this game draws it 16:9 (a widescreen patch): show it so. */
+    private val modWide by lazy { com.boxxy.mods.Mods.wantsWide(this, gameSettingsKey) }
+
+    /** The aspect ratio to show: the setting, except that Auto follows a
+     *  widescreen mod, as it follows a widescreen game. */
+    private fun effectiveAspect(): Int = gameInt("aspect_ratio", 1).let { if (it == 1 && modWide) 3 else it }
 
     private var insigniaDns: com.boxxy.xboxlive.InsigniaDns? = null
 
@@ -2840,7 +2851,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         /* The picture follows the setting only with Auto aspect; a fixed
          * aspect would leave this menu's 4:3 / 16:9 untrue. */
         if (gameInt("aspect_ratio", 1) != 1) {
-            NativeInterface.setAspectRatio(1)
+            NativeInterface.setAspectRatio(if (modWide) 3 else 1)
             if (gameId == "dashboard") {
                 GameSettings.setOverride(this, gameSettingsKey, "aspect_ratio", null)
                 mainPrefs.edit().putInt("aspect_ratio", 1).apply()
@@ -2885,7 +2896,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
 
     /** Read graphics settings from main_prefs and push to native layer. */
     private fun applyGraphicsSettings() {
-        NativeInterface.setAspectRatio(gameInt("aspect_ratio", 1))
+        NativeInterface.setAspectRatio(effectiveAspect())
         NativeInterface.setBrightness(gameInt("brightness", 100))
         NativeInterface.setFilterNearest(mainPrefs.getBoolean("filter_nearest", false))
         NativeInterface.setSurfaceScale(gameInt("surface_scale", 1))

@@ -231,6 +231,9 @@ class MainActivity : ComponentActivity() {
                     composable("settings/backup") {
                         com.boxxy.settings.BackupScreen(navController)
                     }
+                    composable("settings/mods") {
+                        com.boxxy.settings.ModsScreen(navController)
+                    }
                     composable("settings/about") {
                         com.boxxy.settings.AboutScreen(navController)
                     }

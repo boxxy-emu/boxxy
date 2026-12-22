@@ -11,10 +11,15 @@ import com.boxxy.NativeInterface
  * patch finds other bytes, the mod waits (the game is not there yet, or this
  * is another version of it).
  *
+ * A mod that is switched off is checked too, and taken back out wherever
+ * all its patched bytes are found: a save state made while it was on brings
+ * them back.  Patches come out in reverse order, so a jump into new code goes
+ * before the code it jumps to.
+ *
  * Each check stops the emulated CPU between instructions for a moment (a few
  * microseconds); a mod has a handful of patches.
  */
-class ModRunner(private val mods: List<Mod>) {
+class ModRunner(private val mods: List<Mod>, private val off: List<Mod> = emptyList()) {
     enum class State { WAITING, ACTIVE }
 
     @Volatile private var running = false
@@ -22,9 +27,10 @@ class ModRunner(private val mods: List<Mod>) {
     private val state = HashMap<String, State>()
 
     fun start() {
-        if (running || mods.isEmpty()) return
+        if (running || (mods.isEmpty() && off.isEmpty())) return
         running = true
-        Log.i(TAG, "mods on: " + mods.joinToString { "${it.id} (${it.patches.size} patches)" })
+        Log.i(TAG, "mods on: " + mods.joinToString { "${it.id} (${it.patches.size} patches)" } +
+                   "; off: " + off.joinToString { it.id })
         thread = Thread({ loop() }, "boxxy-mods").apply { isDaemon = true; start() }
     }
 
@@ -43,6 +49,7 @@ class ModRunner(private val mods: List<Mod>) {
                         state[m.id] = now
                     }
                 }
+                for (m in off) takeOut(m)
                 Thread.sleep(PERIOD_MS)
             } catch (_: InterruptedException) {
                 return
@@ -72,6 +79,22 @@ class ModRunner(private val mods: List<Mod>) {
         }
         Log.i(TAG, "${m.id}: applied ${m.patches.size} patches")
         return State.ACTIVE
+    }
+
+    /** If all of [m]'s patched bytes are in place, put the original ones back. */
+    private fun takeOut(m: Mod) {
+        for (p in m.patches) {
+            val r = NativeInterface.patchGuest(p.address, p.patched, p.original, true, null)
+            if (r != PatchResult.READY) return               // not (all) there: nothing to take out
+        }
+        for (p in m.patches.asReversed()) {
+            val r = NativeInterface.patchGuest(p.address, p.patched, p.original, false, null)
+            if (r != PatchResult.APPLIED && r != PatchResult.ALREADY) {
+                Log.w(TAG, "${m.id}: patch at 0x%x did not come out (%d)".format(p.address, r))
+                return
+            }
+        }
+        Log.i(TAG, "${m.id}: switched off, so took its ${m.patches.size} patches out (from a save state)")
     }
 
     private companion object {

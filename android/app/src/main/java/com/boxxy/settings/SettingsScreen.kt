@@ -56,6 +56,14 @@ fun SettingsScreen(navController: NavController) {
             }
             item {
                 SettingsGroupRow(
+                    icon = Icons.Outlined.Extension,
+                    title = "Mods",
+                    subtitle = "Widescreen and other changes to games",
+                    onClick = { navController.navigate("settings/mods") },
+                )
+            }
+            item {
+                SettingsGroupRow(
                     icon = Icons.Outlined.SportsEsports,
                     title = "Controls",
                     subtitle = "Controller mapping",
