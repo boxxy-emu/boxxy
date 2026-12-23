@@ -145,7 +145,7 @@ fun GraphicsSettingsScreen(
                                    "it draw a true 16:9 picture, shown full " +
                                    "screen with Auto. Games that do not would " +
                                    "look stretched -- leave it off for those " +
-                                   "(long-press a game \u2192 Game settings). " +
+                                   "(Y on a game, or long-press it \u2192 More settings for this game). " +
                                    "Also in the in-game menu, where the picture " +
                                    "changes at once and games pick it up when " +
                                    "they restart. Changing it in the Xbox " +

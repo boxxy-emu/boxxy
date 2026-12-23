@@ -9,6 +9,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import com.boxxy.ui.focusRing
 import androidx.navigation.NavController
 import com.boxxy.mods.Mod
 import com.boxxy.mods.Mods
@@ -44,15 +48,34 @@ fun ModsScreen(navController: NavController) {
     }
 }
 
-/** A card of mods, each with its switch. */
+/** A card of mods, each with its switch.  The whole row toggles, so the
+ *  controller lands on (and rings) the row, not just the small switch.
+ *  [title], if given, is drawn inside the card, above the mods. */
 @Composable
-fun ModsCard(mods: List<Mod>) {
+fun ModsCard(mods: List<Mod>, title: String? = null) {
     val context = LocalContext.current
     OutlinedCard(modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(modifier = Modifier.padding(vertical = 8.dp)) {
+            if (title != null) {
+                Text(title, style = MaterialTheme.typography.titleSmall,
+                     color = MaterialTheme.colorScheme.primary,
+                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+            }
             mods.forEach { mod ->
                 var on by remember(mod.gameKey, mod.id) { mutableStateOf(Mods.isEnabled(context, mod)) }
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                val shape = MaterialTheme.shapes.medium
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp)
+                        .focusRing(shape)
+                        .clip(shape)
+                        .toggleable(value = on, role = Role.Switch, onValueChange = {
+                            on = it; Mods.setEnabled(context, mod, it)
+                        })
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                ) {
                     Column(Modifier.weight(1f)) {
                         Text(mod.name, style = MaterialTheme.typography.bodyLarge)
                         val sub = listOfNotNull(mod.description.takeIf { it.isNotBlank() },
@@ -62,7 +85,7 @@ fun ModsCard(mods: List<Mod>) {
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     Spacer(Modifier.width(12.dp))
-                    Switch(checked = on, onCheckedChange = { on = it; Mods.setEnabled(context, mod, it) })
+                    Switch(checked = on, onCheckedChange = null)
                 }
             }
         }

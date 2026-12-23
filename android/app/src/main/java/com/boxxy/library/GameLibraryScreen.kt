@@ -51,6 +51,7 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.foundation.relocation.bringIntoViewResponder
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.lifecycle.Lifecycle
@@ -73,8 +74,13 @@ fun GameLibraryScreen(
     val steamGridDbKey by settingsViewModel.steamGridDbKey.collectAsState()
     val rows by libraryViewModel.rows.collectAsState()
 
-    // Long-pressed game awaiting an artwork decision.
-    var artTarget by remember { mutableStateOf<GameEntry?>(null) }
+    /* The game whose options panel is open (Y or a long-press), and whether
+     * the controller opened it (focus then starts on Play, and returns to
+     * the card when it closes). */
+    var optionsTarget by remember { mutableStateOf<GameEntry?>(null) }
+    var optionsByController by remember { mutableStateOf(false) }
+    val optionsFocus = remember { FocusRequester() }
+    var optionsHasFocus by remember { mutableStateOf(false) }
 
     /* Bumped whenever the library returns to the front, so resume points the
      * emulator process just wrote show up without a rescan. */
@@ -91,8 +97,8 @@ fun GameLibraryScreen(
     val artPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
-        val target = artTarget
-        artTarget = null
+        val target = optionsTarget
+        optionsTarget = null
         if (uri != null && target != null) libraryViewModel.setCustomArt(target, uri)
     }
     val dirPicker = rememberLauncherForActivityResult(
@@ -383,6 +389,19 @@ fun GameLibraryScreen(
                     .onFocusChanged {
                         if (it.hasFocus) focusedKey = game.uri.toString()
                         else if (focusedKey == game.uri.toString()) focusedKey = null
+                    }
+                    /* Y: this game's options.  X: quick resume, if saved. */
+                    .onPreviewKeyEvent { e ->
+                        val k = e.nativeKeyEvent
+                        val mine = k.keyCode == android.view.KeyEvent.KEYCODE_BUTTON_Y ||
+                                   (k.keyCode == android.view.KeyEvent.KEYCODE_BUTTON_X && resumeAt != null)
+                        if (mine && k.action == android.view.KeyEvent.ACTION_UP) {
+                            if (k.keyCode == android.view.KeyEvent.KEYCODE_BUTTON_Y) {
+                                optionsByController = true
+                                optionsTarget = game
+                            } else launchGame(context, game, settingsViewModel, quickResume = true)
+                        }
+                        mine
                     }) {
                     GameCard(
                         game = game,
@@ -407,11 +426,7 @@ fun GameLibraryScreen(
                                 scope.launch { revealOn(key) }
                             } else launchGame(context, game, settingsViewModel)
                         },
-                        onLongClick = { artTarget = game },
-                        onResume = resumeAt?.let {
-                            { launchGame(context, game, settingsViewModel,
-                                         quickResume = true) }
-                        },
+                        onLongClick = { optionsByController = false; optionsTarget = game },
                     )
                 }
             }
@@ -427,7 +442,13 @@ fun GameLibraryScreen(
     DisposableEffect(useDual, games.isNotEmpty()) {
         val hook: (() -> Unit)? = if (!useDual && games.isNotEmpty()) {
             {
-                if (focusedKey == null && !chromeFocused) {
+                if (optionsTarget != null) {
+                    /* Opened by touch: the first press goes into the panel. */
+                    if (!optionsHasFocus) {
+                        rootView.requestFocusFromTouch()
+                        try { optionsFocus.requestFocus() } catch (_: IllegalStateException) {}
+                    }
+                } else if (focusedKey == null && !chromeFocused) {
                     rootView.requestFocusFromTouch()
                     try { selectedFocus.requestFocus() } catch (_: IllegalStateException) {}
                 }
@@ -437,6 +458,71 @@ fun GameLibraryScreen(
         onDispose { if (LibraryFocus.focusSelected === hook) LibraryFocus.focusSelected = null }
     }
 
+    val selectedResumeAt = remember(selectedGame?.uri, resumeRefresh) {
+        selectedGame?.let { QuickResume.savedAt(context, QuickResume.gameIdFor(it.uri.toString())) }
+    }
+    /* A, X and Y, along the bottom of whichever screen has the cards.  The
+     * name is there too on one screen; in dual-screen mode the top screen
+     * names the game already. */
+    val hintBar: @Composable (Boolean) -> Unit = { overArt ->
+        LibraryHintBar(
+            game = selectedGame,
+            resumeAt = selectedResumeAt,
+            overArt = overArt,
+            showName = !useDual,
+            onPlay = { selectedGame?.let { launchGame(context, it, settingsViewModel) } },
+            onResume = { selectedGame?.let {
+                launchGame(context, it, settingsViewModel, quickResume = true) } },
+            onOptions = { optionsByController = false; optionsTarget = selectedGame },
+        )
+    }
+    fun closeOptions() {
+        optionsTarget = null
+        if (optionsByController) try { selectedFocus.requestFocus() } catch (_: IllegalStateException) {}
+    }
+    val optionsPanel: @Composable () -> Unit = {
+        optionsTarget?.let { game ->
+            val resumeAt = remember(game.uri, resumeRefresh) {
+                QuickResume.savedAt(context, QuickResume.gameIdFor(game.uri.toString()))
+            }
+            GameOptionsPanel(
+                game = game,
+                resumeAt = resumeAt,
+                byController = optionsByController,
+                playFocus = optionsFocus,
+                onFocusInside = { optionsHasFocus = it },
+                isFavorite = favorite == game.uri.toString(),
+                onPlay = { optionsTarget = null; launchGame(context, game, settingsViewModel) },
+                onResume = {
+                    optionsTarget = null
+                    launchGame(context, game, settingsViewModel, quickResume = true)
+                },
+                onToggleFavorite = {
+                    libraryViewModel.setFavorite(
+                        if (favorite == game.uri.toString()) null else game.uri)
+                    closeOptions()
+                    /* Show where it went: the favorite is now first. */
+                    scope.launch {
+                        swiping = false
+                        pickedKey = games.firstOrNull()?.uri?.toString()
+                        gridState.animateScrollToItem(0)
+                    }
+                },
+                onChooseArt = { artPicker.launch(arrayOf("image/*")) },
+                onResetArt = { libraryViewModel.clearCustomArt(game); closeOptions() },
+                onMoreSettings = {
+                    optionsTarget = null
+                    val key = GameSettings.keyFor(game.titleId, game.uri.toString())
+                    navController.navigate("game_settings/$key?name=" +
+                                           android.net.Uri.encode(game.displayName))
+                },
+                onDismiss = { closeOptions() },
+            )
+        }
+    }
+    /* Back (the gesture, or B with the top screen in charge) closes it too. */
+    androidx.activity.compose.BackHandler(enabled = optionsTarget != null) { closeOptions() }
+
     /* Dual screen: the cards go to the lower screen's window. */
     val bottomContent = remember { mutableStateOf<(@Composable () -> Unit)?>(null) }
     SideEffect {
@@ -444,8 +530,15 @@ fun GameLibraryScreen(
             {
                 /* A 1240x1080 touchscreen: one row at full height would show
                  * two cards, so it is kept to about three-quarters. */
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    cards(Modifier.fillMaxWidth().fillMaxHeight(if (gridRows == 1) 0.72f else 1f))
+                Box(Modifier.fillMaxSize()) {
+                    Column(Modifier.fillMaxSize()) {
+                        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            cards(Modifier.fillMaxWidth()
+                                      .fillMaxHeight(if (gridRows == 1) 0.8f else 1f))
+                        }
+                        hintBar(false)
+                    }
+                    optionsPanel()
                 }
             }
         } else null
@@ -454,10 +547,12 @@ fun GameLibraryScreen(
         var p: LibraryPresentation? = null
         if (useDual && started) {
             p = LibraryPresentation(activity!!, dualDisplay!!, bottomContent)
-            p.hasCardFocus = { focusedKey != null }
+            /* While the options panel is open, it has the controller. */
+            p.hasCardFocus = { if (optionsTarget != null) optionsHasFocus else focusedKey != null }
             p.focusSelected = {
                 /* Not composed if scrolled out of view: nothing to focus. */
-                try { selectedFocus.requestFocus() } catch (_: IllegalStateException) {}
+                try { (if (optionsTarget != null) optionsFocus else selectedFocus).requestFocus() }
+                catch (_: IllegalStateException) {}
             }
             try {
                 p.show()
@@ -556,6 +651,7 @@ fun GameLibraryScreen(
                 }
             )
         },
+        bottomBar = { if (!useDual && games.isNotEmpty()) hintBar(artShown) },
         floatingActionButton = {
             FloatingActionButton(onClick = { dirPicker.launch(null) },
                                  modifier = Modifier.onFocusChanged { chromeFocused = it.hasFocus }) {
@@ -602,116 +698,9 @@ fun GameLibraryScreen(
             }
         }
     }
-    }
 
-    artTarget?.let { game ->
-        val resumeAt = QuickResume.savedAt(
-            context, QuickResume.gameIdFor(game.uri.toString()))
-        ArtworkDialog(
-            game = game,
-            resumeAt = resumeAt,
-            onQuickResume = {
-                artTarget = null
-                launchGame(context, game, settingsViewModel, quickResume = true)
-            },
-            onGameSettings = {
-                artTarget = null
-                val key = GameSettings.keyFor(game.titleId, game.uri.toString())
-                navController.navigate("game_settings/$key?name=" +
-                                       android.net.Uri.encode(game.displayName))
-            },
-            isFavorite = favorite == game.uri.toString(),
-            onToggleFavorite = {
-                artTarget = null
-                libraryViewModel.setFavorite(
-                    if (favorite == game.uri.toString()) null else game.uri)
-                /* Show where it went: the favorite is now first. */
-                scope.launch {
-                    swiping = false
-                    pickedKey = games.firstOrNull()?.uri?.toString()
-                    gridState.animateScrollToItem(0)
-                }
-            },
-            onChoose = { artPicker.launch(arrayOf("image/*")) },
-            onReset = {
-                libraryViewModel.clearCustomArt(game)
-                artTarget = null
-            },
-            onDismiss = { artTarget = null },
-        )
+    if (!useDual) optionsPanel()
     }
-}
-
-/**
- * Artwork options for a long-pressed game. Only offered once the disc has been
- * read — art is stored against the title ID, so there is nowhere to put it
- * until that is known.
- */
-@Composable
-private fun ArtworkDialog(
-    game: GameEntry,
-    resumeAt: Long?,
-    onQuickResume: () -> Unit,
-    onGameSettings: () -> Unit,
-    isFavorite: Boolean,
-    onToggleFavorite: () -> Unit,
-    onChoose: () -> Unit,
-    onReset: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(game.displayName) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                /* The alternate way in: a normal tap boots the game. */
-                if (resumeAt != null) {
-                    FilledTonalButton(
-                        onClick = onQuickResume,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text("Quick resume \u00b7 " +
-                             android.text.format.DateUtils.getRelativeTimeSpanString(
-                                 resumeAt).toString())
-                    }
-                }
-                OutlinedButton(
-                    onClick = onGameSettings,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("Game settings")
-                }
-                /* One favorite: it always sits first in the list. */
-                OutlinedButton(
-                    onClick = onToggleFavorite,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Icon(if (isFavorite) Icons.Default.Star else Icons.Default.StarBorder,
-                         contentDescription = null,
-                         modifier = Modifier.size(ButtonDefaults.IconSize))
-                    Spacer(Modifier.width(ButtonDefaults.IconSpacing))
-                    Text(if (isFavorite) "Remove favorite" else "Set as favorite")
-                }
-                Text(
-                    if (game.titleId == null)
-                        "This disc could not be read, so artwork cannot be stored for it."
-                    else
-                        "Choose your own image, or go back to the artwork found on the disc.",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onChoose, enabled = game.titleId != null) {
-                Text("Choose artwork…")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onReset, enabled = game.titleId != null) {
-                Text("Use disc artwork")
-            }
-        },
-    )
 }
 
 private fun launchGame(
