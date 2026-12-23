@@ -19,7 +19,12 @@ import com.boxxy.NativeInterface
  * Each check stops the emulated CPU between instructions for a moment (a few
  * microseconds); a mod has a handful of patches.
  */
-class ModRunner(private val mods: List<Mod>, private val off: List<Mod> = emptyList()) {
+class ModRunner(
+    private val mods: List<Mod>,
+    /** Asked on every check, so a mod can come and go while the game runs
+     *  (a widescreen mod follows the in-game 4:3 / 16:9 switch). */
+    private val wanted: (Mod) -> Boolean,
+) {
     enum class State { WAITING, ACTIVE }
 
     @Volatile private var running = false
@@ -27,10 +32,10 @@ class ModRunner(private val mods: List<Mod>, private val off: List<Mod> = emptyL
     private val state = HashMap<String, State>()
 
     fun start() {
-        if (running || (mods.isEmpty() && off.isEmpty())) return
+        if (running || mods.isEmpty()) return
         running = true
-        Log.i(TAG, "mods on: " + mods.joinToString { "${it.id} (${it.patches.size} patches)" } +
-                   "; off: " + off.joinToString { it.id })
+        Log.i(TAG, "mods: " + mods.joinToString {
+            "${it.id} (${it.patches.size} patches, ${if (wanted(it)) "on" else "off"})" })
         thread = Thread({ loop() }, "boxxy-mods").apply { isDaemon = true; start() }
     }
 
@@ -43,13 +48,13 @@ class ModRunner(private val mods: List<Mod>, private val off: List<Mod> = emptyL
         while (running) {
             try {
                 for (m in mods) {
+                    if (!wanted(m)) { takeOut(m); state.remove(m.id); continue }
                     val now = tick(m)
                     if (now != state[m.id]) {
                         Log.i(TAG, "${m.id}: ${now.name.lowercase()}")
                         state[m.id] = now
                     }
                 }
-                for (m in off) takeOut(m)
                 Thread.sleep(PERIOD_MS)
             } catch (_: InterruptedException) {
                 return
@@ -94,7 +99,7 @@ class ModRunner(private val mods: List<Mod>, private val off: List<Mod> = emptyL
                 return
             }
         }
-        Log.i(TAG, "${m.id}: switched off, so took its ${m.patches.size} patches out (from a save state)")
+        Log.i(TAG, "${m.id}: switched off, so took its ${m.patches.size} patches out")
     }
 
     private companion object {

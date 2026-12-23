@@ -64,6 +64,17 @@ fun ModsCard(mods: List<Mod>, title: String? = null) {
             mods.forEach { mod ->
                 var on by remember(mod.gameKey, mod.id) { mutableStateOf(Mods.isEnabled(context, mod)) }
                 val shape = MaterialTheme.shapes.medium
+                /* A widescreen mod is driven by the Widescreen setting. */
+                if (mod.wide) {
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+                        Text(mod.name, style = MaterialTheme.typography.bodyLarge)
+                        Text("Used by the Widescreen setting (Settings \u2192 Graphics). " +
+                             mod.description,
+                             style = MaterialTheme.typography.bodySmall,
+                             color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    return@forEach
+                }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier

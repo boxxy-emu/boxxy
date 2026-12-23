@@ -88,8 +88,6 @@ object Mods {
     fun enabledFor(context: Context, gameKey: String): List<Mod> =
         forGame(context, gameKey).filter { isEnabled(context, it) }
 
-    /** Whether any mod on for [gameKey] asks for the game to be shown at 16:9. */
-    fun wantsWide(context: Context, gameKey: String): Boolean = enabledFor(context, gameKey).any { it.wide }
 
     private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 

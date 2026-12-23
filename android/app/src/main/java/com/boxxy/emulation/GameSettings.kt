@@ -7,6 +7,11 @@ import com.boxxy.library.XisoReader
 /**
  * Per-game overrides of launch-time settings (OPEN-WORK A4).
  *
+ * Only the picture settings are the player's to choose per game
+ * ([Spec.perGame]).  The compatibility and performance settings follow the
+ * built-in list ([Compatibility]) or else the global setting; an override
+ * saved for one of them before they stopped being per-game is ignored.
+ *
  * Each game may override any [Spec]; an absent entry means "use the global
  * setting", so changing a global setting still reaches every game that has
  * not overridden it.  Games are keyed by the disc's title ID -- stable across
@@ -32,27 +37,31 @@ object GameSettings {
         val choices: List<Pair<String, String>>,
         /** The global setting, read the same way the settings screens do. */
         val global: (android.content.SharedPreferences) -> String,
-        /** Built-in per-title defaults, by game key, that win over the
-         *  global setting (but not over the user's own override). */
-        val titleDefaults: Map<String, String> = emptyMap(),
+        /** Shown and overridable per game.  The others come from
+         *  [Compatibility] or the global setting only. */
+        val perGame: Boolean = false,
     )
 
     val SPECS = listOf(
         Spec("surface_scale", "Resolution scale", "Graphics",
              listOf("1" to "1× (native)", "2" to "2×", "3" to "3×"),
-             { it.getInt("surface_scale", 1).toString() }),
+             { it.getInt("surface_scale", 1).toString() },
+             perGame = true),
         Spec("aspect_ratio", "Aspect ratio", "Graphics",
              listOf("0" to "Native (640×480 integer scale)", "1" to "Auto (matches the game)",
                     "2" to "4:3 (pillarbox / letterbox)", "3" to "16:9 (stretch to fill)"),
-             { it.getInt("aspect_ratio", 1).toString() }),
+             { it.getInt("aspect_ratio", 1).toString() },
+             perGame = true),
         /* The Xbox's EEPROM widescreen flag: games that support it render
          * true 16:9, and Auto aspect then fills the screen. */
         Spec("brightness", "Brightness", "Graphics",
              BRIGHTNESS_STEPS.map { it.toString() to "$it%" },
-             { it.getInt("brightness", 100).toString() }),
+             { it.getInt("brightness", 100).toString() },
+             perGame = true),
         Spec("xbox_widescreen", "Widescreen (16:9)", "Graphics",
              listOf("false" to "Off", "true" to "On"),
-             { it.getBoolean("xbox_widescreen", false).toString() }),
+             { it.getBoolean(Widescreen.KEY, Widescreen.DEFAULT).toString() },
+             perGame = true),
         Spec("accurate_mem_ordering", "Accurate memory ordering", "Compatibility",
              listOf("false" to "Off", "true" to "On"),
              { it.getBoolean("accurate_mem_ordering", false).toString() }),
@@ -69,13 +78,17 @@ object GameSettings {
          * Halo and Tony Hawk's Pro Skater 2x, millions of times a run. */
         Spec("x87_rounding", "Accurate x87 rounding", "Compatibility",
              listOf("false" to "Off", "true" to "On"),
-             { it.getBoolean("x87_rounding", false).toString() },
-             titleDefaults = mapOf("t4d530004" to "true", "t41560001" to "true")),
+             { it.getBoolean("x87_rounding", false).toString() }),
     )
 
-    /** The built-in default for [gameKey], if this title has one. */
+    /** The built-in value for [gameKey], if the compatibility list has one. */
     fun titleDefault(gameKey: String, prefKey: String): String? =
-        SPECS.firstOrNull { it.prefKey == prefKey }?.titleDefaults?.get(gameKey)
+        Compatibility.valueFor(gameKey, prefKey)
+
+    /** The settings the player chooses per game. */
+    val PER_GAME get() = SPECS.filter { it.perGame }
+
+    private fun isPerGame(prefKey: String) = SPECS.any { it.prefKey == prefKey && it.perGame }
 
     /** The key for a game whose title ID is known (the library has it). */
     fun keyFor(titleId: Int?, isoUri: String): String =
@@ -85,8 +98,11 @@ object GameSettings {
     fun keyFor(context: Context, isoUri: String): String =
         keyFor(XisoReader.readTitleId(context, Uri.parse(isoUri)), isoUri)
 
+    /** The player's choice for this game; never for a setting that is not
+     *  per-game (an old saved one is ignored). */
     fun override(context: Context, gameKey: String, prefKey: String): String? =
-        prefs(context).getString("$gameKey/$prefKey", null)
+        if (!isPerGame(prefKey)) null
+        else prefs(context).getString("$gameKey/$prefKey", null)
 
     fun setOverride(context: Context, gameKey: String, prefKey: String, value: String?) {
         prefs(context).edit().apply {
@@ -102,7 +118,7 @@ object GameSettings {
     }
 
     fun overrideCount(context: Context, gameKey: String): Int =
-        prefs(context).all.keys.count { it.startsWith("$gameKey/") }
+        PER_GAME.count { override(context, gameKey, it.prefKey) != null }
 
     fun effectiveBoolean(context: Context, gameKey: String, prefKey: String, default: Boolean): Boolean =
         override(context, gameKey, prefKey)?.toBooleanStrictOrNull()

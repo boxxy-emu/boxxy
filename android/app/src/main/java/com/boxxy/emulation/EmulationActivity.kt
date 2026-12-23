@@ -1457,7 +1457,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
                 onFullyHidden = onHidden,
                 initialBrightnessLabel = "${gameInt("brightness", 100)}%",
                 onCycleBrightness = { cycleBrightness() },
-                initialWidescreenLabel = widescreenLabel(NativeInterface.isWidescreen()),
+                initialWidescreenLabel = widescreenLabel(isWide()),
                 onToggleWidescreen = { toggleWidescreen() },
                 onCycleOverlay = { cycleOverlayMode() },
                 onTogglePerf = { togglePerfOverlay() },
@@ -1877,15 +1877,25 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         modRunner.start()
     }
 
-    /** The game's enabled mods, applied to its memory while it runs. */
+    /** The game's mods, applied to its memory while it runs: each one
+     *  switched on, and a widescreen mod while Widescreen is on for it. */
     private val modRunner by lazy {
-        val all = com.boxxy.mods.Mods.forGame(this, gameSettingsKey)
-        val on = all.filter { com.boxxy.mods.Mods.isEnabled(this, it) }
-        com.boxxy.mods.ModRunner(on, all - on.toSet())
+        com.boxxy.mods.ModRunner(com.boxxy.mods.Mods.forGame(this, gameSettingsKey)) { m ->
+            if (m.wide) modWide else com.boxxy.mods.Mods.isEnabled(this, m)
+        }
     }
 
-    /** A mod on for this game draws it 16:9 (a widescreen patch): show it so. */
-    private val modWide by lazy { com.boxxy.mods.Mods.wantsWide(this, gameSettingsKey) }
+    private val isDashboard get() = gameId == "dashboard"
+
+    /** This game's widescreen mod is wanted (Widescreen.modOn at launch;
+     *  the in-game switch changes it live, and the mod runner follows). */
+    @Volatile private var modWideNow: Boolean? = null
+    private var modWide: Boolean
+        get() = modWideNow ?: Widescreen.modOn(this, gameSettingsKey).also { modWideNow = it }
+        set(v) { modWideNow = v }
+
+    /** Shown at 16:9 now: the console's flag, or a widescreen mod. */
+    private fun isWide() = NativeInterface.isWidescreen() || modWide
 
     /** The aspect ratio to show: the setting, except that Auto follows a
      *  widescreen mod, as it follows a widescreen game. */
@@ -2647,7 +2657,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         panelState.overlayLabel.value = overlayModeLabel()
         panelState.perfLabel.value = perfOverlayLabel()
         panelState.brightnessLabel.value = "${gameInt("brightness", 100)}%"
-        panelState.widescreenLabel.value = widescreenLabel(NativeInterface.isWidescreen())
+        panelState.widescreenLabel.value = widescreenLabel(isWide())
         panelState.recordingLabel.value = when {
             InputRecorder.isRecording -> "Stop recording"
             InputRecorder.isPlaying   -> "Playback active"
@@ -2841,18 +2851,33 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
 
     private fun widescreenLabel(on: Boolean) = if (on) "16:9" else "4:3"
 
-    /** The in-game menu's Aspect ratio (4:3 / 16:9): the running Xbox's
-     *  widescreen setting, kept as Boxxy's too.  The picture follows at once;
-     *  games when they restart. */
+    /**
+     * The in-game menu's Aspect ratio (4:3 / 16:9).  For a game Boxxy knows
+     * supports widescreen (and the dashboard) it is the global Widescreen
+     * setting; a widescreen mod goes in or out at once, and a game that
+     * supports it natively picks the console setting up when it restarts.
+     * For any other game it is the player saying this one supports it: an
+     * override for this game.
+     */
     private fun toggleWidescreen(): String {
-        val next = !NativeInterface.isWidescreen()
-        NativeInterface.setWidescreenLive(next)
-        saveWidescreenSetting(next)
+        val next = !isWide()
+        val support = if (isDashboard) Widescreen.Support.NATIVE
+                      else Widescreen.support(this, gameSettingsKey)
+        if (support == Widescreen.Support.NONE) {
+            NativeInterface.setWidescreenLive(next)
+            /* Off is the default for a game not known to support it. */
+            GameSettings.setOverride(this, gameSettingsKey, Widescreen.KEY,
+                                     if (next) "true" else null)
+        } else {
+            GameSettings.setOverride(this, gameSettingsKey, Widescreen.KEY, null)
+            mainPrefs.edit().putBoolean(Widescreen.KEY, next).apply()
+            if (support == Widescreen.Support.MOD) modWide = next
+            else NativeInterface.setWidescreenLive(next)
+        }
         /* The picture follows the setting only with Auto aspect; a fixed
          * aspect would leave this menu's 4:3 / 16:9 untrue. */
         if (gameInt("aspect_ratio", 1) != 1) {
-            NativeInterface.setAspectRatio(if (modWide) 3 else 1)
-            if (gameId == "dashboard") {
+            if (isDashboard) {
                 GameSettings.setOverride(this, gameSettingsKey, "aspect_ratio", null)
                 mainPrefs.edit().putInt("aspect_ratio", 1).apply()
             } else {
@@ -2860,37 +2885,24 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
                     if (mainPrefs.getInt("aspect_ratio", 1) == 1) null else "1")
             }
         }
-        if (gameId != "dashboard") {
+        NativeInterface.setAspectRatio(effectiveAspect())
+        if (!isDashboard && support != Widescreen.Support.MOD) {
             showMessage("${widescreenLabel(next)}: games switch to it when they restart")
         }
         return widescreenLabel(next)
     }
 
-    /**
-     * Keep Boxxy's widescreen setting equal to the Xbox's, which writes it to
-     * the EEPROM at every launch.  From the dashboard (no disc) it is the
-     * global setting, as the dashboard's own is console-wide; in a game it is
-     * that game's, like the menu's brightness (no override when it matches).
-     */
-    private fun saveWidescreenSetting(on: Boolean) {
-        if (gameId == "dashboard") {
-            GameSettings.setOverride(this, gameSettingsKey, "xbox_widescreen", null)
-            mainPrefs.edit().putBoolean("xbox_widescreen", on).apply()
-        } else {
-            val global = mainPrefs.getBoolean("xbox_widescreen", false)
-            GameSettings.setOverride(this, gameSettingsKey, "xbox_widescreen",
-                                     if (on == global) null else on.toString())
-        }
-    }
-
     /** The dashboard may have changed the Xbox's widescreen setting itself;
-     *  keep it, or the next launch writes Boxxy's old one back. */
+     *  keep it as the global setting, or the next launch writes Boxxy's old
+     *  one back.  In a game the console flag is Boxxy's to set (a loaded save
+     *  state can carry another one; that is put right natively). */
     private fun syncWidescreenSetting() {
-        if (!emulationStarted) return
+        if (!emulationStarted || !isDashboard) return
         val live = NativeInterface.isWidescreen()
-        if (live != gameBool("xbox_widescreen", false)) {
+        if (live != Widescreen.global(this)) {
             Log.i("xemu-android", "widescreen changed by the Xbox: now ${if (live) "on" else "off"}")
-            saveWidescreenSetting(live)
+            GameSettings.setOverride(this, gameSettingsKey, Widescreen.KEY, null)
+            mainPrefs.edit().putBoolean(Widescreen.KEY, live).apply()
         }
     }
 
@@ -2926,13 +2938,15 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         NativeInterface.setAsyncShaders(gameBool("async_shaders", true))
         NativeInterface.setX87Rounding(gameBool("x87_rounding", false))
         /* Into the EEPROM before the machine reads it (qemu_init). */
-        NativeInterface.setWidescreen(gameBool("xbox_widescreen", false))
+        NativeInterface.setWidescreen(Widescreen.consoleFlag(this, gameSettingsKey, isDashboard))
         Log.i("xemu-android", "game settings $gameSettingsKey: " +
               GameSettings.SPECS.joinToString { sp ->
                   sp.prefKey + "=" + (GameSettings.override(this, gameSettingsKey, sp.prefKey)
                                       ?: GameSettings.titleDefault(gameSettingsKey, sp.prefKey)
-                                          ?.let { "$it(title)" }
-                                      ?: "global") })
+                                          ?.let { "$it(built-in)" }
+                                      ?: "global") } +
+              "; widescreen ${Widescreen.support(this, gameSettingsKey)}, " +
+              "flag ${Widescreen.consoleFlag(this, gameSettingsKey, isDashboard)}, mod $modWide")
     }
 
     /** Read overlay settings from main_prefs and apply position + visibility. */

@@ -3,7 +3,7 @@
   "title": "4d530004",
   "game": "Halo: Combat Evolved",
   "name": "Widescreen (16:9)",
-  "description": "A true 16:9 view: more to the sides (86° instead of 70°), nothing stretched. The HUD is still drawn for 4:3.",
+  "description": "Renders a true 16:9 view. The HUD is still drawn for 4:3.",
   "author": "Boxxy",
   "aspect": "16:9",
   "notes": "For the USA Rev 2 disc (default.xbe). The frustum builder at 0x5c5e0 takes the viewport width; this multiplies it by 3/4 (jmp at 0x5c613 into two padding caves), which widens the horizontal view by 4/3 and leaves the vertical one.",

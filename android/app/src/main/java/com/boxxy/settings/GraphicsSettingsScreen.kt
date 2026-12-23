@@ -140,16 +140,11 @@ fun GraphicsSettingsScreen(
                     HorizontalDivider()
                     SettingsSwitchRow(
                         label = "Widescreen (16:9)",
-                        subtitle = "The Xbox's own widescreen setting, as on " +
-                                   "a console's dashboard. Games that support " +
-                                   "it draw a true 16:9 picture, shown full " +
-                                   "screen with Auto. Games that do not would " +
-                                   "look stretched -- leave it off for those " +
-                                   "(Y on a game, or long-press it \u2192 More settings for this game). " +
-                                   "Also in the in-game menu, where the picture " +
-                                   "changes at once and games pick it up when " +
-                                   "they restart. Changing it in the Xbox " +
-                                   "dashboard changes it here too.",
+                        subtitle = "Games that support widescreen fill the " +
+                                   "screen with a true 16:9 picture: natively, " +
+                                   "like Halo 2, or with a widescreen mod, like " +
+                                   "Halo. Every other game stays 4:3, so " +
+                                   "nothing is stretched. Also in the in-game menu.",
                         checked = xboxWidescreen,
                     ) { settingsViewModel.setXboxWidescreen(it) }
                 }

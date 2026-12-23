@@ -9,13 +9,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
+import com.boxxy.emulation.Compatibility
 import com.boxxy.emulation.GameSettings
+import com.boxxy.emulation.Widescreen
 import com.boxxy.mods.Mods
 
 /**
- * Per-game settings (A4).  Each row is "Default" -- the global setting,
- * named so it is clear what that means today -- or an override that applies
- * to this game only.  Takes effect the next time the game starts.
+ * Per-game settings (A4): the picture settings only.  Each row is "Default"
+ * -- the global setting, named so it is clear what that means today -- or an
+ * override that applies to this game only.  Takes effect the next time the
+ * game starts.  Compatibility fixes are built in ([Compatibility]) and only
+ * listed here, so the player can see them but has nothing to set.
  */
 @Composable
 fun GameSettingsScreen(navController: NavController, gameKey: String, gameName: String) {
@@ -34,19 +38,20 @@ fun GameSettingsScreen(navController: NavController, gameKey: String, gameName: 
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Text(
-                "Settings for this game only. “Default” follows your " +
+                "Picture settings for this game only. “Default” follows your " +
                 "global settings. Changes apply the next time the game starts.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 8.dp),
             )
             /* Mods first: a widescreen patch is the change most worth finding. */
-            val mods = remember(gameKey) { Mods.forGame(context, gameKey) }
+            /* Widescreen mods follow the Widescreen setting: no switch of their own. */
+            val mods = remember(gameKey) { Mods.forGame(context, gameKey).filter { !it.wide } }
             if (mods.isNotEmpty()) {
                 SettingsSectionLabel("Mods")
                 ModsCard(mods)
             }
-            GameSettings.SPECS.groupBy { it.section }.forEach { (section, specs) ->
+            GameSettings.PER_GAME.groupBy { it.section }.forEach { (section, specs) ->
                 SettingsSectionLabel(section)
                 OutlinedCard(modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(12.dp),
@@ -54,13 +59,26 @@ fun GameSettingsScreen(navController: NavController, gameKey: String, gameName: 
                         specs.forEach { spec ->
                             key(spec.prefKey, version) {
                                 val current = GameSettings.override(context, gameKey, spec.prefKey)
-                                val titleDefault = spec.titleDefaults[gameKey]
-                                val defaultValue = titleDefault ?: spec.global(global)
+                                val titleDefault = GameSettings.titleDefault(gameKey, spec.prefKey)
+                                /* Widescreen's default depends on whether
+                                 * Boxxy knows the game supports it. */
+                                val wide = spec.prefKey == Widescreen.KEY
+                                val support = Widescreen.support(context, gameKey)
+                                val defaultValue = titleDefault
+                                    ?: if (wide) (Widescreen.global(context) &&
+                                                  support != Widescreen.Support.NONE).toString()
+                                    else spec.global(global)
                                 val valueLabel = spec.choices
                                     .firstOrNull { it.first == defaultValue }?.second ?: "?"
-                                val defaultLabel = if (titleDefault != null)
-                                    "Default ($valueLabel \u2014 recommended for this game)"
-                                else "Default ($valueLabel)"
+                                val defaultLabel = when {
+                                    titleDefault != null ->
+                                        "Default ($valueLabel \u2014 recommended for this game)"
+                                    wide && support == Widescreen.Support.NONE ->
+                                        "Default ($valueLabel \u2014 not known to support it)"
+                                    wide && support == Widescreen.Support.MOD ->
+                                        "Default ($valueLabel \u2014 with a widescreen mod)"
+                                    else -> "Default ($valueLabel)"
+                                }
                                 val options = listOf(null to defaultLabel) + spec.choices
                                 Text(spec.label, style = MaterialTheme.typography.bodyMedium)
                                 SettingsDropdown(
@@ -73,6 +91,28 @@ fun GameSettingsScreen(navController: NavController, gameKey: String, gameName: 
                                         version++
                                     },
                                 )
+                            }
+                        }
+                    }
+                }
+            }
+            /* What Boxxy does for this game by itself. */
+            val fixes = remember(gameKey) { Compatibility.fixesFor(gameKey) }
+            if (fixes.isNotEmpty()) {
+                SettingsSectionLabel("Built-in fixes")
+                OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(12.dp),
+                           verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        fixes.forEach { fix ->
+                            val spec = GameSettings.SPECS.firstOrNull { it.prefKey == fix.prefKey }
+                            val value = spec?.choices?.firstOrNull { it.first == fix.value }?.second
+                                ?: fix.value
+                            Column {
+                                Text("${spec?.label ?: fix.prefKey}: $value",
+                                     style = MaterialTheme.typography.bodyMedium)
+                                Text(fix.why + " Boxxy sets this for you.",
+                                     style = MaterialTheme.typography.bodySmall,
+                                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
                     }

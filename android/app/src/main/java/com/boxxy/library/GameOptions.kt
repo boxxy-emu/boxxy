@@ -156,7 +156,8 @@ fun GameOptionsPanel(
 ) {
     val context = LocalContext.current
     val gameKey = remember(game.uri) { GameSettings.keyFor(game.titleId, game.uri.toString()) }
-    val mods = remember(gameKey) { Mods.forGame(context, gameKey) }
+    /* Widescreen mods follow the Widescreen setting: no switch here. */
+    val mods = remember(gameKey) { Mods.forGame(context, gameKey).filter { !it.wide } }
     /* Reset is only offered when there is something of the player's to undo. */
     val hasOwnArt = remember(game.titleId, game.coverUri) {
         game.titleId?.let { ArtworkRepository.customArtFor(context, it) } != null
@@ -212,30 +213,24 @@ fun GameOptionsPanel(
                              color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-                /* With a resume point, carrying on is the usual choice, so it
-                 * comes first and has the focus. */
                 val resumeF = focusBorder(); val playF = focusBorder()
                 val outline = ButtonDefaults.outlinedButtonBorder
                 val favF = focusBorder(outline)
                 val artF = focusBorder(outline); val discF = focusBorder(outline)
                 val moreF = focusBorder(); val closeF = focusBorder()
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    if (resumeAt != null) {
-                        Button(onClick = onResume, interactionSource = resumeF.source,
-                               border = resumeF.border,
-                               modifier = Modifier.weight(1f).focusRequester(first)) {
-                            Text("Resume")
-                        }
-                        FilledTonalButton(onClick = onPlay, interactionSource = playF.source,
-                                          border = playF.border, modifier = Modifier.weight(1f)) {
-                            Text("Start over")
-                        }
-                    } else {
-                        Button(onClick = onPlay, interactionSource = playF.source,
-                               border = playF.border,
-                               modifier = Modifier.weight(1f).focusRequester(first)) {
-                            Text("Play")
-                        }
+                /* Resume when there is a resume point, else Play.  Starting
+                 * fresh is A on the card (the hint bar's Play). */
+                if (resumeAt != null) {
+                    Button(onClick = onResume, interactionSource = resumeF.source,
+                           border = resumeF.border,
+                           modifier = Modifier.fillMaxWidth().focusRequester(first)) {
+                        Text("Resume")
+                    }
+                } else {
+                    Button(onClick = onPlay, interactionSource = playF.source,
+                           border = playF.border,
+                           modifier = Modifier.fillMaxWidth().focusRequester(first)) {
+                        Text("Play")
                     }
                 }
                 if (mods.isNotEmpty()) ModsCard(mods, title = "Mods")
