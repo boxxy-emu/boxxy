@@ -1457,6 +1457,8 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
                 onFullyHidden = onHidden,
                 initialBrightnessLabel = "${gameInt("brightness", 100)}%",
                 onCycleBrightness = { cycleBrightness() },
+                initialResolutionLabel = resolutionLabel(gameInt("surface_scale", 1)),
+                onCycleResolution = { cycleResolution() },
                 initialWidescreenLabel = widescreenLabel(isWide()),
                 onToggleWidescreen = { toggleWidescreen() },
                 onCycleOverlay = { cycleOverlayMode() },
@@ -2567,6 +2569,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
                 QuickAction.EXIT           -> afterPulse {
                     openPanelScreen(BottomPanelState.Screen.CONFIRM_EXIT) }
                 QuickAction.BRIGHTNESS     -> panelState.brightnessLabel.value = cycleBrightness()
+                QuickAction.RESOLUTION     -> panelState.resolutionLabel.value = cycleResolution()
                 QuickAction.WIDESCREEN     -> panelState.widescreenLabel.value = toggleWidescreen()
                 QuickAction.OVERLAY        -> panelState.overlayLabel.value = cycleOverlayMode()
                 QuickAction.PERF_OVERLAY   -> panelState.perfLabel.value = togglePerfOverlay()
@@ -2657,6 +2660,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         panelState.overlayLabel.value = overlayModeLabel()
         panelState.perfLabel.value = perfOverlayLabel()
         panelState.brightnessLabel.value = "${gameInt("brightness", 100)}%"
+        panelState.resolutionLabel.value = resolutionLabel(gameInt("surface_scale", 1))
         panelState.widescreenLabel.value = widescreenLabel(isWide())
         panelState.recordingLabel.value = when {
             InputRecorder.isRecording -> "Stop recording"
@@ -2847,6 +2851,24 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
                                  if (next == global) null else next.toString())
         NativeInterface.setBrightness(next)
         return "$next%"
+    }
+
+    private fun resolutionLabel(scale: Int) = "$scale\u00d7"
+
+    /**
+     * In-game menu: step the resolution scale (1x, 2x, 3x) and apply it at
+     * once.  It is the global setting, for every game: a per-game one would
+     * need explaining.  The surfaces are re-rendered at the new size on the
+     * next frame (ui/xemu.c).
+     */
+    private fun cycleResolution(): String {
+        val steps = GameSettings.SCALE_STEPS
+        val cur = gameInt("surface_scale", 1)
+        val next = steps[(steps.indexOf(cur).coerceAtLeast(0) + 1) % steps.size]
+        GameSettings.setOverride(this, gameSettingsKey, "surface_scale", null)
+        mainPrefs.edit().putInt("surface_scale", next).apply()
+        NativeInterface.setSurfaceScale(next)
+        return resolutionLabel(next)
     }
 
     private fun widescreenLabel(on: Boolean) = if (on) "16:9" else "4:3"

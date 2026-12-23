@@ -510,11 +510,12 @@ fun GameLibraryScreen(
                 },
                 onChooseArt = { artPicker.launch(arrayOf("image/*")) },
                 onResetArt = { libraryViewModel.clearCustomArt(game); closeOptions() },
-                onMoreSettings = {
-                    optionsTarget = null
+                /* Changes made in the in-game menu stick to the game; this
+                 * puts it back on the global settings. */
+                onResetChanges = run {
                     val key = GameSettings.keyFor(game.titleId, game.uri.toString())
-                    navController.navigate("game_settings/$key?name=" +
-                                           android.net.Uri.encode(game.displayName))
+                    if (GameSettings.overrideCount(context, key) == 0) null
+                    else ({ GameSettings.clearAll(context, key); closeOptions() })
                 },
                 onDismiss = { closeOptions() },
             )

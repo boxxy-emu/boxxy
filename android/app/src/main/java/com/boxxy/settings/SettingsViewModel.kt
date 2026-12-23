@@ -450,6 +450,7 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
         refreshPerfOverlay()
         _xboxWidescreen.value = prefs.getBoolean(com.boxxy.emulation.Widescreen.KEY, com.boxxy.emulation.Widescreen.DEFAULT)
         _aspectRatio.value = prefs.getInt("aspect_ratio", 1)
+        _surfaceScale.value = prefs.getInt("surface_scale", 1)
     }
 
     fun setOverlayPosition(value: String) {

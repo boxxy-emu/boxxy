@@ -28,6 +28,9 @@ object GameSettings {
     /** Brightness choices, in percent; 100 leaves the picture unchanged. */
     val BRIGHTNESS_STEPS = listOf(85, 100, 115, 130, 150, 175, 200)
 
+    /** Resolution scale choices (the in-game menu cycles through them). */
+    val SCALE_STEPS = listOf(1, 2, 3)
+
     /** One overridable setting: its main_prefs key, label and choices. */
     data class Spec(
         val prefKey: String,
@@ -45,8 +48,7 @@ object GameSettings {
     val SPECS = listOf(
         Spec("surface_scale", "Resolution scale", "Graphics",
              listOf("1" to "1× (native)", "2" to "2×", "3" to "3×"),
-             { it.getInt("surface_scale", 1).toString() },
-             perGame = true),
+             { it.getInt("surface_scale", 1).toString() }),
         Spec("aspect_ratio", "Aspect ratio", "Graphics",
              listOf("0" to "Native (640×480 integer scale)", "1" to "Auto (matches the game)",
                     "2" to "4:3 (pillarbox / letterbox)", "3" to "16:9 (stretch to fill)"),

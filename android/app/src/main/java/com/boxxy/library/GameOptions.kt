@@ -151,7 +151,9 @@ fun GameOptionsPanel(
     onChooseArt: () -> Unit,
     /** Drops artwork the player chose, back to the automatic cover. */
     onResetArt: () -> Unit,
-    onMoreSettings: () -> Unit,
+    /** Clears what the player changed for this game in the in-game menu
+     *  (brightness, resolution, widescreen); null when there is nothing. */
+    onResetChanges: (() -> Unit)?,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -217,7 +219,7 @@ fun GameOptionsPanel(
                 val outline = ButtonDefaults.outlinedButtonBorder
                 val favF = focusBorder(outline)
                 val artF = focusBorder(outline); val discF = focusBorder(outline)
-                val moreF = focusBorder(); val closeF = focusBorder()
+                val resetF = focusBorder(); val closeF = focusBorder()
                 /* Resume when there is a resume point, else Play.  Starting
                  * fresh is A on the card (the hint bar's Play). */
                 if (resumeAt != null) {
@@ -262,9 +264,11 @@ fun GameOptionsPanel(
                     }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = onMoreSettings, interactionSource = moreF.source,
-                               border = moreF.border) {
-                        Text("More settings for this game")
+                    if (onResetChanges != null) {
+                        TextButton(onClick = onResetChanges, interactionSource = resetF.source,
+                                   border = resetF.border) {
+                            Text("Reset this game\u2019s changes")
+                        }
                     }
                     Spacer(Modifier.weight(1f))
                     TextButton(onClick = onDismiss, interactionSource = closeF.source,

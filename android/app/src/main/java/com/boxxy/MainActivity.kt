@@ -237,13 +237,6 @@ class MainActivity : ComponentActivity() {
                     composable("settings/about") {
                         com.boxxy.settings.AboutScreen(navController)
                     }
-                    composable("game_settings/{key}?name={name}") { entry ->
-                        GameSettingsScreen(
-                            navController,
-                            gameKey = entry.arguments?.getString("key") ?: return@composable,
-                            gameName = entry.arguments?.getString("name") ?: "Game settings",
-                        )
-                    }
                 }
             }
         }

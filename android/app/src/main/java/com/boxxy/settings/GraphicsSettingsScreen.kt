@@ -179,7 +179,8 @@ fun GraphicsSettingsScreen(
             OutlinedCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(12.dp),
                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Multiplies NV2A surface render resolution. Takes effect on next launch.",
+                    Text("Draws games at this multiple of the Xbox\u2019s resolution: sharper, but heavier. " +
+                         "Also in the in-game menu.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                     val scaleOptions = listOf(1 to "1× (Native)", 2 to "2×", 3 to "3×")

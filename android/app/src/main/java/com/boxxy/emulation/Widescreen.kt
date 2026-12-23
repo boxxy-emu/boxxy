@@ -15,9 +15,9 @@ import com.boxxy.mods.Mods
  *   applied; the console flag stays off, as the game ignores it.
  * - [Support.NONE]: neither -- shown 4:3, as anything else would stretch it.
  *
- * A per-game override (the game's More settings) is the player saying "this
- * game does support it" (or "keep it 4:3"); it sets the console flag as
- * asked, for games the list does not know yet.  The dashboard is
+ * A per-game override (the in-game toggle, in a game not on the list) is
+ * the player saying "this game does support it"; it sets the console flag
+ * as asked, for games the list does not know yet.  The dashboard is
  * console-wide: it gets the setting as is.
  */
 object Widescreen {
