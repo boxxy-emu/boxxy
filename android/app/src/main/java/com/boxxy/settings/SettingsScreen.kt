@@ -14,6 +14,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import com.boxxy.ui.focusRing
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -38,84 +42,13 @@ fun SettingsScreen(navController: NavController) {
             verticalArrangement = Arrangement.spacedBy(8.dp),
             contentPadding = PaddingValues(vertical = 16.dp),
         ) {
-            item {
+            items(SETTINGS_CATEGORIES.size) { i ->
+                val c = SETTINGS_CATEGORIES[i]
                 SettingsGroupRow(
-                    icon = Icons.Outlined.Memory,
-                    title = "System",
-                    subtitle = "BIOS, MCPX, hard drive, game folders",
-                    onClick = { navController.navigate("settings/system") },
-                )
-            }
-            item {
-                SettingsGroupRow(
-                    icon = Icons.Outlined.Tv,
-                    title = "Graphics",
-                    subtitle = "Renderer, aspect ratio, custom driver",
-                    onClick = { navController.navigate("settings/graphics") },
-                )
-            }
-            item {
-                SettingsGroupRow(
-                    icon = Icons.Outlined.Extension,
-                    title = "Mods",
-                    subtitle = "Widescreen and other changes to games",
-                    onClick = { navController.navigate("settings/mods") },
-                )
-            }
-            item {
-                SettingsGroupRow(
-                    icon = Icons.Outlined.SportsEsports,
-                    title = "Controls",
-                    subtitle = "Controller mapping",
-                    onClick = { navController.navigate("settings/controls") },
-                )
-            }
-            item {
-                SettingsGroupRow(
-                    icon = Icons.Outlined.Language,
-                    title = "Network",
-                    subtitle = "Online play (Insignia)",
-                    onClick = { navController.navigate("settings/network") },
-                )
-            }
-            item {
-                SettingsGroupRow(
-                    icon = Icons.Outlined.VolumeUp,
-                    title = "Audio",
-                    subtitle = "Audio settings",
-                    onClick = { navController.navigate("settings/audio") },
-                )
-            }
-            item {
-                SettingsGroupRow(
-                    icon = Icons.Outlined.BarChart,
-                    title = "Overlay",
-                    subtitle = "Performance overlay position and metrics",
-                    onClick = { navController.navigate("settings/overlay") },
-                )
-            }
-            item {
-                SettingsGroupRow(
-                    icon = Icons.Outlined.Tune,
-                    title = "Advanced",
-                    subtitle = "Shader cache, diagnostics",
-                    onClick = { navController.navigate("settings/advanced") },
-                )
-            }
-            item {
-                SettingsGroupRow(
-                    icon = Icons.Outlined.SettingsBackupRestore,
-                    title = "Backup",
-                    subtitle = "Save or restore your saves, settings and Xbox hard disk",
-                    onClick = { navController.navigate("settings/backup") },
-                )
-            }
-            item {
-                SettingsGroupRow(
-                    icon = Icons.Outlined.Info,
-                    title = "About",
-                    subtitle = "Version ${com.boxxy.BuildConfig.VERSION_NAME}",
-                    onClick = { navController.navigate("settings/about") },
+                    icon = c.icon,
+                    title = c.title,
+                    subtitle = c.subtitle,
+                    onClick = { navController.navigate("settings/${c.key}") },
                 )
             }
         }
@@ -131,7 +64,7 @@ fun SettingsGroupRow(
 ) {
     Card(
         onClick = onClick,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().focusRing(CardDefaults.shape),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
         ),
@@ -169,18 +102,25 @@ fun SettingsSubScreenScaffold(
     navController: NavController,
     content: @Composable (PaddingValues) -> Unit,
 ) {
+    /* In the two-pane layout the page sits beside the list, which has the
+     * back arrow and the status-bar inset. */
+    val inPane = LocalSettingsPane.current
     Scaffold(
         topBar = {
             @OptIn(ExperimentalMaterial3Api::class)
             TopAppBar(
                 title = { Text(title) },
                 navigationIcon = {
-                    IconButton(onClick = { navController.popBackStack() }) {
-                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Back")
+                    if (!inPane) {
+                        IconButton(onClick = { navController.popBackStack() }) {
+                            Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Back")
+                        }
                     }
-                }
+                },
+                windowInsets = if (inPane) WindowInsets(0) else TopAppBarDefaults.windowInsets,
             )
         },
+        contentWindowInsets = if (inPane) WindowInsets(0) else ScaffoldDefaults.contentWindowInsets,
         content = content,
     )
 }
@@ -233,8 +173,16 @@ fun SettingsSectionLabel(text: String) {
 
 @Composable
 fun SettingsSwitchRow(label: String, subtitle: String? = null, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    /* The whole row toggles, so the controller lands on (and rings) the
+     * row, not just the small switch. */
+    val shape = MaterialTheme.shapes.medium
     Row(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .focusRing(shape)
+            .clip(shape)
+            .toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -245,6 +193,6 @@ fun SettingsSwitchRow(label: String, subtitle: String? = null, checked: Boolean,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(checked = checked, onCheckedChange = null)
     }
 }

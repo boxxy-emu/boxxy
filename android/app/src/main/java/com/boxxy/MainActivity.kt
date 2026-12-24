@@ -204,40 +204,14 @@ class MainActivity : ComponentActivity() {
                         GameLibraryScreen(navController, libraryViewModel, settingsViewModel)
                     }
                     composable("settings") {
-                        SettingsScreen(navController)
+                        com.boxxy.settings.SettingsHome(navController, settingsViewModel, libraryViewModel)
                     }
-                    composable("settings/system") {
-                        SystemSettingsScreen(navController, settingsViewModel, libraryViewModel)
-                    }
-                    composable("settings/graphics") {
-                        GraphicsSettingsScreen(navController, settingsViewModel)
-                    }
-                    composable("settings/controls") {
-                        ControlsSettingsScreen(navController, settingsViewModel)
-                    }
-                    composable("settings/network") {
-                        NetworkSettingsScreen(navController, settingsViewModel)
-                    }
-                    composable("settings/xboxlive") {
-                        XboxLiveSetupScreen(navController, settingsViewModel)
-                    }
-                    composable("settings/audio") {
-                        AudioSettingsScreen(navController)
-                    }
-                    composable("settings/overlay") {
-                        OverlaySettingsScreen(navController, settingsViewModel)
-                    }
-                    composable("settings/advanced") {
-                        AdvancedSettingsScreen(navController, settingsViewModel)
-                    }
-                    composable("settings/backup") {
-                        com.boxxy.settings.BackupScreen(navController)
-                    }
-                    composable("settings/mods") {
-                        com.boxxy.settings.ModsScreen(navController)
-                    }
-                    composable("settings/about") {
-                        com.boxxy.settings.AboutScreen(navController)
+                    /* Each page on its own: the narrow layout's way in, and
+                     * pages opened from another page (Network -> Online play). */
+                    composable("settings/{page}") { entry ->
+                        com.boxxy.settings.SettingsPage(
+                            entry.arguments?.getString("page") ?: return@composable,
+                            navController, settingsViewModel, libraryViewModel)
                     }
                 }
             }
