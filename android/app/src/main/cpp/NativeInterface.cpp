@@ -240,6 +240,17 @@ Java_com_boxxy_NativeInterface_saveState(JNIEnv *env, jclass clazz, jstring name
     return env->NewStringUTF(xemu_android_last_state_error());
 }
 
+/* Game companions: copy guest RAM into [out] (a direct ByteBuffer), from
+ * [addr].  False outside RAM or before the machine exists. */
+JNIEXPORT jboolean JNICALL
+Java_com_boxxy_NativeInterface_readGuestRam(JNIEnv *env, jclass clazz, jlong addr, jobject out, jint len) {
+    void *dst = env->GetDirectBufferAddress(out);
+    if (!dst || len < 0 || env->GetDirectBufferCapacity(out) < len) {
+        return JNI_FALSE;
+    }
+    return xemu_android_guest_ram_read((uint64_t)addr, dst, (uint64_t)len) ? JNI_TRUE : JNI_FALSE;
+}
+
 /* Diagnostics (debuggable builds only): guest physical memory. */
 JNIEXPORT jbyteArray JNICALL
 Java_com_boxxy_NativeInterface_debugReadPhys(JNIEnv *env, jclass clazz, jlong addr, jint len) {

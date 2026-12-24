@@ -143,6 +143,8 @@ class BottomPanelState {
      *  root screen; Quick has sub-screens.  (A third, Menu, held the in-game
      *  menu's settings; they are Quick actions now.) */
     enum class Tab(val title: String, @DrawableRes val icon: Int) {
+        /** The running game's companion (Halo's map), when it has one: first, and opened first. */
+        COMPANION("Game", R.drawable.ic_panel_map),
         QUICK("Quick actions", R.drawable.ic_panel_star),
         PERF("Performance", R.drawable.ic_panel_speed_4),
     }
@@ -151,7 +153,15 @@ class BottomPanelState {
         HOME(Tab.QUICK), SAVE_SLOTS(Tab.QUICK), LOAD_SLOTS(Tab.QUICK),
         CONFIRM_EXIT(Tab.QUICK),
         PERF(Tab.PERF),
+        COMPANION(Tab.COMPANION),
     }
+
+    /** The running game's companion, if it has one (com.boxxy.companion). */
+    val companion = mutableStateOf<com.boxxy.companion.GameCompanion?>(null)
+
+    /** The tabs shown: the companion's first, when there is one. */
+    fun tabs(): List<Tab> =
+        if (companion.value != null) listOf(Tab.COMPANION, Tab.QUICK, Tab.PERF) else listOf(Tab.QUICK, Tab.PERF)
 
     /**
      * Idle state during play (D3).  DIM fades the panel's content; BLANK
@@ -228,7 +238,7 @@ class BottomPanelState {
                        (if (editing.value) QuickAction.available(quickActions.value).size else 0)
         Screen.SAVE_SLOTS, Screen.LOAD_SLOTS -> slots.value.size
         Screen.CONFIRM_EXIT -> 2
-        Screen.PERF -> 0
+        Screen.PERF, Screen.COMPANION -> 0
     }
 
     /** Move the controller highlight within the 4-column grid. */
@@ -383,21 +393,23 @@ private fun BottomPanel(state: BottomPanelState, actions: BottomPanelActions) {
         return
     }
     val scheme = MaterialTheme.colorScheme
-    val tabs = BottomPanelState.Tab.values()
+    val tabs = state.tabs()
     val current = state.screen.value.tab
-    val pager = rememberPagerState(initialPage = current.ordinal) { tabs.size }
+    val pager = rememberPagerState(initialPage = tabs.indexOf(current).coerceAtLeast(0)) { tabs.size }
     val scope = rememberCoroutineScope()
 
     /* Keep the pager and the panel state in step both ways: a swipe that
      * settles on another page selects that tab, and a tab opened by code
      * (the MENU pill, Back) scrolls the pager there. */
     LaunchedEffect(pager.settledPage) {
-        val settled = tabs[pager.settledPage]
+        val settled = tabs.getOrNull(pager.settledPage) ?: return@LaunchedEffect
         if (settled != state.screen.value.tab) actions.onSelectTab(settled)
     }
     LaunchedEffect(current) {
-        if (pager.currentPage != current.ordinal) pager.animateScrollToPage(current.ordinal)
+        val i = tabs.indexOf(current)
+        if (i >= 0 && pager.currentPage != i) pager.animateScrollToPage(i)
     }
+    val onCompanion = tabs.getOrNull(pager.currentPage) == BottomPanelState.Tab.COMPANION
 
     val dim = state.sleep.value == BottomPanelState.Sleep.DIM
     val here = state.controllerHere.value
@@ -420,14 +432,17 @@ private fun BottomPanel(state: BottomPanelState, actions: BottomPanelActions) {
                 containerColor = scheme.background,
                 modifier = Modifier.padding(top = 4.dp),
             ) {
-                tabs.forEach { t ->
+                tabs.forEachIndexed { i, t ->
+                    val companion = state.companion.value
                     Tab(
-                        selected = pager.currentPage == t.ordinal,
-                        onClick = { scope.launch { pager.animateScrollToPage(t.ordinal) } },
+                        selected = pager.currentPage == i,
+                        onClick = { scope.launch { pager.animateScrollToPage(i) } },
                         icon = {
                             Icon(
-                                painterResource(t.icon),
-                                contentDescription = t.title,
+                                painterResource(if (t == BottomPanelState.Tab.COMPANION && companion != null)
+                                                    companion.tabIcon else t.icon),
+                                contentDescription = if (t == BottomPanelState.Tab.COMPANION && companion != null)
+                                                         companion.tabTitle else t.title,
                                 modifier = Modifier.size(28.dp),
                             )
                         },
@@ -438,7 +453,8 @@ private fun BottomPanel(state: BottomPanelState, actions: BottomPanelActions) {
 
             HorizontalPager(
                 state = pager,
-                userScrollEnabled = !state.editing.value,   /* a drag moves a tile instead */
+                /* A drag moves a tile in the editor, and turns the companion's map. */
+                userScrollEnabled = !state.editing.value && !onCompanion,
                 verticalAlignment = Alignment.Top,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             ) { page ->
@@ -449,6 +465,7 @@ private fun BottomPanel(state: BottomPanelState, actions: BottomPanelActions) {
                              else when (tab) {
                                  BottomPanelState.Tab.QUICK -> BottomPanelState.Screen.HOME
                                  BottomPanelState.Tab.PERF -> BottomPanelState.Screen.PERF
+                                 BottomPanelState.Tab.COMPANION -> BottomPanelState.Screen.COMPANION
                              }
                 Column(modifier = Modifier.fillMaxSize()) {
                     when (screen) {
@@ -457,15 +474,16 @@ private fun BottomPanel(state: BottomPanelState, actions: BottomPanelActions) {
                             else HomeGrid(state, actions)
                         BottomPanelState.Screen.CONFIRM_EXIT -> ConfirmExit(state, actions)
                         BottomPanelState.Screen.PERF -> PerfView(state.perf.value)
+                        BottomPanelState.Screen.COMPANION -> state.companion.value?.Content()
                         else -> SlotGrid(state, actions)
                     }
                 }
             }
 
-            StatusLine(state, hidden = state.editing.value)
+            StatusLine(state, hidden = state.editing.value || onCompanion)
             if (here) {
                 ControllerHints(state)
-            } else if (pager.currentPage != BottomPanelState.Tab.PERF.ordinal && !state.editing.value) {
+            } else if (tabs.getOrNull(pager.currentPage) == BottomPanelState.Tab.QUICK && !state.editing.value) {
                 /* The Performance tab shows all of it; elsewhere, the summary. */
                 Text(
                     state.stats.value,

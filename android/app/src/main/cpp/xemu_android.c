@@ -964,3 +964,43 @@ void xemu_android_debug_read_phys(uint64_t addr, void *buf, uint64_t len)
 {
     cpu_physical_memory_read(addr, buf, len);
 }
+
+/*
+ * Copy guest RAM for the game companions (the Halo map reads the player's
+ * position and the loaded level from it, ~10 times a second, from an app
+ * thread).  A plain copy from the RAM block's host memory: no BQL or RCU,
+ * nothing that can stall the emulator.  The block lives for the whole run
+ * (a load rewrites its contents, never moves it).  A read may see a value
+ * the guest is changing at that instant -- callers check what they read.
+ * Returns false outside RAM, or before the machine exists.
+ *
+ * Found by name, through calls that pass only pointers and sizes: this file
+ * is built by CMake without CONFIG_INT128, so a struct holding an Int128
+ * (memory_region_find's MemoryRegionSection) has a different size here than
+ * in the core, and returning one corrupted the stack.
+ */
+static uint8_t *g_guest_ram;
+static uint64_t g_guest_ram_size;
+
+bool xemu_android_guest_ram_read(uint64_t addr, void *buf, uint64_t len)
+{
+    if (!g_guest_ram) {
+        if (!xemu_android_qemu_initialized()) {
+            return false;
+        }
+        RAMBlock *rb = qemu_ram_block_by_name("xbox.ram");
+        if (!rb) {
+            return false;
+        }
+        g_guest_ram_size = qemu_ram_get_used_length(rb);
+        g_guest_ram = qemu_ram_get_host_addr(rb);
+        if (!g_guest_ram) {
+            return false;
+        }
+    }
+    if (addr >= g_guest_ram_size || len > g_guest_ram_size - addr) {
+        return false;
+    }
+    memcpy(buf, g_guest_ram + addr, len);
+    return true;
+}

@@ -168,6 +168,9 @@ bool xemu_android_save_state(const char *name);
 bool xemu_android_load_state(const char *name);
 /* Diagnostics (debuggable builds): copy guest physical memory to a buffer. */
 void xemu_android_debug_read_phys(uint64_t addr, void *buf, uint64_t len);
+/* Guest RAM for the game companions; false outside RAM or before start. */
+bool xemu_android_guest_ram_read(uint64_t addr, void *buf, uint64_t len);
+
 bool xemu_android_delete_state(const char *name);
 void xemu_android_prune_states(void);
 const char *xemu_android_last_state_error(void);

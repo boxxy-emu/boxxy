@@ -1,0 +1,264 @@
+package com.boxxy.companion.halo
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.opengl.GLES30.*
+import android.opengl.GLSurfaceView
+import android.opengl.Matrix
+import android.view.GestureDetector
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import java.nio.IntBuffer
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.sin
+
+/**
+ * What the map draws, built off the GL thread by [HaloCompanion] and handed
+ * over whole: the section's vertices, and index lists for the edges and faces
+ * of the rooms revealed so far.
+ */
+class HaloMapScene(
+    val section: HaloSection,
+    val lines: IntArray,
+    val walls: IntArray,
+    val floors: IntArray,
+    /** Every face drawn: depth only, so lines behind a wall stay hidden. */
+    val depth: IntArray,
+)
+
+/**
+ * The Halo map: a cutaway wireframe hologram of the loaded section, cyan on
+ * near-black, rooms appearing as the player enters them (the Mac viewer's
+ * Explore mode, tools/halo-map/viewer).  Drag to turn, pinch to zoom; the
+ * camera follows the player.  Draws only when something changed.
+ */
+@SuppressLint("ViewConstructor")
+class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurfaceView(context) {
+    private val renderer = MapRenderer()
+    private val scale = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScale(d: ScaleGestureDetector): Boolean {
+            model.distance = (model.distance / d.scaleFactor).coerceIn(6f, 600f)
+            requestRender(); return true
+        }
+    })
+    private var lastX = 0f; private var lastY = 0f; private var dragging = false
+    private val gestures = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
+        override fun onLongPress(e: MotionEvent) {
+            if (!scale.isInProgress && dragging) { dragging = false; model.onLongPress?.invoke() }
+        }
+    })
+
+    init {
+        setEGLContextClientVersion(3)
+        setEGLConfigChooser(8, 8, 8, 8, 24, 0)
+        preserveEGLContextOnPause = true
+        setRenderer(renderer)
+        renderMode = RENDERMODE_WHEN_DIRTY
+        model.onChange = { requestRender() }
+    }
+
+    override fun onDetachedFromWindow() {
+        if (model.onChange != null) model.onChange = null
+        super.onDetachedFromWindow()
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        scale.onTouchEvent(e)
+        gestures.onTouchEvent(e)
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> { lastX = e.x; lastY = e.y; dragging = true }
+            MotionEvent.ACTION_POINTER_DOWN -> dragging = false
+            MotionEvent.ACTION_MOVE -> if (dragging && e.pointerCount == 1 && !scale.isInProgress) {
+                model.yaw -= (e.x - lastX) * 0.3f
+                model.pitch = (model.pitch + (e.y - lastY) * 0.2f).coerceIn(15f, 89f)
+                lastX = e.x; lastY = e.y; requestRender()
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> dragging = false
+        }
+        parent?.requestDisallowInterceptTouchEvent(true)
+        return true
+    }
+
+    private inner class MapRenderer : Renderer {
+        private var prog = 0; private var uMvp = 0; private var uColor = 0; private var uCut = 0; private var uEdge = 0
+        private var vbo = 0; private var uploaded: HaloSection? = null
+        private val ibo = IntArray(4); private val count = IntArray(4)
+        private var shownScene: HaloMapScene? = null
+        private var markerVbo = 0
+        private val proj = FloatArray(16); private val view = FloatArray(16); private val mvp = FloatArray(16)
+        private val tmp = FloatArray(16); private val model4 = FloatArray(16)
+        private var aspect = 1f
+        private val target = FloatArray(3)
+        private var hasTarget = false
+
+        override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+            prog = program(
+                "#version 300 es\nuniform mat4 uMvp; layout(location=0) in vec3 aPos; out float vZ;\n" +
+                "void main() { vZ = aPos.z; gl_Position = uMvp * vec4(aPos, 1.0); }",
+                // The cutaway: nothing above uCut (a little over the player's head), so walls
+                // never stand between the camera and the floor; where a wall is sliced, a bright
+                // line (uEdge), which reads as a floor plan; levels well below, dimmer.
+                "#version 300 es\nprecision highp float; uniform vec4 uColor; uniform float uCut, uEdge;\n" +
+                "in float vZ; out vec4 o;\n" +
+                "void main() {\n" +
+                "  if (vZ > uCut) discard;\n" +
+                "  float a = uColor.a * mix(0.3, 1.0, smoothstep(uCut - $LOW_FADE, uCut - $LOW_FULL, vZ));\n" +
+                "  vec3 c = uColor.rgb;\n" +
+                "  if (uEdge > 0.0 && uCut - vZ < fwidth(vZ) * 1.6) { c = vec3(0.31, 0.85, 1.0); a = uEdge; }\n" +
+                "  o = vec4(c, a);\n" +
+                "}")
+            uMvp = glGetUniformLocation(prog, "uMvp"); uColor = glGetUniformLocation(prog, "uColor")
+            uCut = glGetUniformLocation(prog, "uCut"); uEdge = glGetUniformLocation(prog, "uEdge")
+            val ids = IntArray(6); glGenBuffers(6, ids, 0)
+            vbo = ids[0]; for (i in 0..3) ibo[i] = ids[1 + i]; markerVbo = ids[5]
+            // The player: an arrow (4 points, 2 triangles) and a ring, in units of the marker size.
+            val m = ArrayList<Float>()
+            fun p(x: Float, y: Float) { m += x; m += y; m += 0f }
+            p(0.9f, 0f); p(-0.5f, 0.55f); p(-0.2f, 0f); p(0.9f, 0f); p(-0.2f, 0f); p(-0.5f, -0.55f)
+            for (i in 0..40) { val a = i / 40f * 6.2832f; p(cos(a) * 1.1f, sin(a) * 1.1f) }
+            glBindBuffer(GL_ARRAY_BUFFER, markerVbo)
+            glBufferData(GL_ARRAY_BUFFER, m.size * 4, floats(m.toFloatArray()), GL_STATIC_DRAW)
+            uploaded = null; shownScene = null
+        }
+
+        override fun onSurfaceChanged(gl: GL10?, w: Int, h: Int) {
+            glViewport(0, 0, w, h); aspect = w.toFloat() / max(1, h)
+        }
+
+        override fun onDrawFrame(gl: GL10?) {
+            glClearColor(0.016f, 0.027f, 0.051f, 1f)
+            glClear(GL_COLOR_BUFFER_BIT or GL_DEPTH_BUFFER_BIT)
+            val scene = model.scene ?: return
+            if (uploaded !== scene.section) {
+                glBindBuffer(GL_ARRAY_BUFFER, vbo)
+                glBufferData(GL_ARRAY_BUFFER, scene.section.verts.size * 4, floats(scene.section.verts), GL_STATIC_DRAW)
+                uploaded = scene.section; hasTarget = false
+            }
+            if (shownScene !== scene) {
+                val lists = arrayOf(scene.depth, scene.walls, scene.floors, scene.lines)
+                for (i in 0..3) {
+                    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo[i])
+                    glBufferData(GL_ELEMENT_ARRAY_BUFFER, max(4, lists[i].size * 4), ints(lists[i]), GL_DYNAMIC_DRAW)
+                    count[i] = lists[i].size
+                }
+                shownScene = scene
+            }
+
+            // Camera: glide towards the player, orbit at the player's chosen angle and distance.
+            val pos = model.pos
+            var moving = false
+            if (pos != null) {
+                if (!hasTarget) { pos.copyInto(target); hasTarget = true }
+                for (k in 0..2) {
+                    val d = pos[k] - target[k]
+                    if (abs(d) > 0.01f) { target[k] += d * 0.18f; moving = true } else target[k] = pos[k]
+                }
+            }
+            val dist = model.distance
+            val yaw = Math.toRadians(model.yaw.toDouble()); val pitch = Math.toRadians(model.pitch.toDouble())
+            val ex = target[0] + (dist * cos(pitch) * cos(yaw)).toFloat()
+            val ey = target[1] + (dist * cos(pitch) * sin(yaw)).toFloat()
+            val ez = target[2] + (dist * sin(pitch)).toFloat()
+            Matrix.perspectiveM(proj, 0, 45f, aspect, max(0.05f, dist / 200f), dist * 20f + 400f)
+            Matrix.setLookAtM(view, 0, ex, ey, ez, target[0], target[1], target[2], 0f, 0f, 1f)
+            Matrix.multiplyMM(mvp, 0, proj, 0, view, 0)
+
+            glUseProgram(prog)
+            glUniformMatrix4fv(uMvp, 1, false, mvp, 0)
+            glUniform1f(uCut, if (hasTarget) target[2] + CUT_ABOVE else 1e9f); glUniform1f(uEdge, 0f)
+            glBindBuffer(GL_ARRAY_BUFFER, vbo)
+            glEnableVertexAttribArray(0)
+            glVertexAttribPointer(0, 3, GL_FLOAT, false, 0, 0)
+            glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL)
+
+            // 1. Depth only, pushed back, so the lines on a face pass and the ones behind it don't.
+            glColorMask(false, false, false, false); glDepthMask(true)
+            glEnable(GL_POLYGON_OFFSET_FILL); glPolygonOffset(2f, 2f)
+            drawElems(0, GL_TRIANGLES)
+            glColorMask(true, true, true, true); glDepthMask(false)
+            // 2. Faint fills: walls, then floors a little stronger.
+            glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+            glPolygonOffset(1f, 1f)
+            glUniform1f(uEdge, 0.9f)
+            glUniform4f(uColor, 0.11f, 0.44f, 0.60f, 0.16f); drawElems(1, GL_TRIANGLES)
+            glUniform1f(uEdge, 0f)
+            glUniform4f(uColor, 0.11f, 0.44f, 0.60f, 0.28f); drawElems(2, GL_TRIANGLES)
+            glDisable(GL_POLYGON_OFFSET_FILL)
+            // 3. The edges: Halo's hologram cyan.
+            glUniform4f(uColor, 0.31f, 0.85f, 1f, 0.85f); drawElems(3, GL_LINES)
+
+            // 4. The player, over everything.
+            if (pos != null) {
+                glDisable(GL_DEPTH_TEST)
+                glUniform1f(uCut, 1e9f)
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0)
+                val f = model.fwd
+                val heading = if (f != null && abs(f[0]) + abs(f[1]) > 0.01f)
+                    Math.toDegrees(atan2(f[1], f[0]).toDouble()).toFloat() else 0f
+                val size = max(0.45f, dist / 40f)
+                Matrix.setIdentityM(model4, 0)
+                Matrix.translateM(model4, 0, pos[0], pos[1], pos[2] + 0.05f)
+                Matrix.rotateM(model4, 0, heading, 0f, 0f, 1f)
+                Matrix.scaleM(model4, 0, size, size, size)
+                Matrix.multiplyMM(tmp, 0, mvp, 0, model4, 0)
+                glUniformMatrix4fv(uMvp, 1, false, tmp, 0)
+                glBindBuffer(GL_ARRAY_BUFFER, markerVbo)
+                glVertexAttribPointer(0, 3, GL_FLOAT, false, 0, 0)
+                glUniform4f(uColor, 1f, 1f, 1f, 0.95f); glDrawArrays(GL_TRIANGLES, 0, 6)
+                glUniform4f(uColor, 1f, 1f, 1f, 0.6f); glDrawArrays(GL_LINE_STRIP, 6, 41)
+            }
+            glDisable(GL_BLEND); glDepthMask(true)
+            if (moving) requestRender()
+        }
+
+        private fun drawElems(i: Int, mode: Int) {
+            if (count[i] == 0) return
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo[i])
+            glDrawElements(mode, count[i], GL_UNSIGNED_INT, 0)
+        }
+    }
+
+    private companion object {
+        /** World units (about 3 m each) kept above the player: a storey's walls, no ceiling. */
+        const val CUT_ABOVE = 0.9f
+        /** Below the player by this much, geometry starts to dim, down to 30% at [LOW_FADE]. */
+        const val LOW_FULL = 2.5f; const val LOW_FADE = 7f
+    }
+
+    private fun program(vs: String, fs: String): Int {
+        fun shader(type: Int, src: String) = glCreateShader(type).also { glShaderSource(it, src); glCompileShader(it) }
+        return glCreateProgram().also { p ->
+            glAttachShader(p, shader(GL_VERTEX_SHADER, vs)); glAttachShader(p, shader(GL_FRAGMENT_SHADER, fs))
+            glLinkProgram(p)
+        }
+    }
+
+    private fun floats(a: FloatArray): FloatBuffer =
+        ByteBuffer.allocateDirect(a.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().put(a).also { it.position(0) }
+
+    private fun ints(a: IntArray): IntBuffer =
+        ByteBuffer.allocateDirect(max(4, a.size * 4)).order(ByteOrder.nativeOrder()).asIntBuffer().put(a).also { it.position(0) }
+}
+
+/** What the map shows and how it is looked at; shared by the companion's thread and the view. */
+class HaloMapModel {
+    @Volatile var scene: HaloMapScene? = null
+    @Volatile var pos: FloatArray? = null
+    @Volatile var fwd: FloatArray? = null
+    @Volatile var yaw = -90f
+    @Volatile var pitch = 62f
+    @Volatile var distance = 28f
+    @Volatile var onChange: (() -> Unit)? = null
+    /** A finger held on the map (on the main thread). */
+    var onLongPress: (() -> Unit)? = null
+    fun changed() { onChange?.invoke() }
+}

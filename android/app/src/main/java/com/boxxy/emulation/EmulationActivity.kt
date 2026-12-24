@@ -681,6 +681,11 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         val iso = intent.getStringExtra("iso") ?: ""
         if (iso.isEmpty()) "g_dashboard" else GameSettings.keyFor(this, iso)
     }
+    /** The running game's lower-screen companion (Halo's map), if it has one. */
+    private val companion: com.boxxy.companion.GameCompanion? by lazy {
+        com.boxxy.companion.GameCompanion.forGame(this, gameSettingsKey)
+    }
+
     private fun gameInt(key: String, default: Int) =
         GameSettings.effectiveInt(this, gameSettingsKey, key, default)
     private fun gameBool(key: String, default: Boolean) =
@@ -1087,6 +1092,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
 
     override fun onDestroy() {
         super.onDestroy()
+        companion?.stop()
         NativeInterface.flushBlockDevices()
         isoPfd?.close()
     }
@@ -2173,10 +2179,16 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
                 if (launchedExternally) "Exit game" else "Exit to library"
             panelIdleMode = mainPrefs.getInt(PREF_PANEL_IDLE, 0)
             refreshPanelMenuLabels()
+            /* A game with a companion opens the panel on it. */
+            companion?.let {
+                panelState.companion.value = it
+                panelState.screen.value = BottomPanelState.Screen.COMPANION
+            }
             val panel = BottomScreenPresentation(this, target, panelState, panelActions)
             try {
                 panel.show()
                 bottomScreen = panel
+                companion?.start()
                 notePanelActivity()
             } catch (e: WindowManager.InvalidDisplayException) {
                 Log.w("xemu-android", "dual screen: display ${target.displayId} went away", e)
@@ -2202,6 +2214,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
     }
 
     private fun hideDualScreen() {
+        companion?.stop()
         panelHandler.removeCallbacks(panelIdleRunnable)
         panelHandler.removeCallbacks(editIdleRunnable)
         panelState.sleep.value = BottomPanelState.Sleep.AWAKE
@@ -2280,7 +2293,9 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
 
     private fun maybeSleepPanel() {
         if (bottomScreen == null || panelIdleMode == 0) return
-        if (userPaused || panelState.controllerHere.value || panelState.busy.value) {
+        /* The companion is there to be watched while playing: it stays lit. */
+        if (userPaused || panelState.controllerHere.value || panelState.busy.value ||
+            panelState.screen.value == BottomPanelState.Screen.COMPANION) {
             panelHandler.postDelayed(panelIdleRunnable, PANEL_IDLE_MS)
             return
         }
@@ -2367,7 +2382,8 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
                      * a sub-screen it steps up one level. */
                     when (panelState.screen.value) {
                         BottomPanelState.Screen.HOME,
-                        BottomPanelState.Screen.PERF -> setPanelController(false)
+                        BottomPanelState.Screen.PERF,
+                        BottomPanelState.Screen.COMPANION -> setPanelController(false)
                         BottomPanelState.Screen.CONFIRM_EXIT ->
                             panelActions.onConfirmExit(false)
                         else -> panelActions.onBackToHome()
@@ -2479,8 +2495,9 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
     private fun switchPanelTab(step: Int) {
         notePanelActivity()
         if (panelState.editing.value) return
-        val tabs = BottomPanelState.Tab.values()
-        val next = tabs[(panelState.screen.value.tab.ordinal + step + tabs.size) % tabs.size]
+        val tabs = panelState.tabs()
+        val at = tabs.indexOf(panelState.screen.value.tab).coerceAtLeast(0)
+        val next = tabs[(at + step + tabs.size) % tabs.size]
         panelActions.onSelectTab(next)
         panelState.focus.intValue = 0
         if (panelState.tileCount() == 0) panelState.tabFocus.value = true   /* nothing below to focus */
@@ -2514,7 +2531,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
             BottomPanelState.Screen.HOME ->
                 panelState.quickActions.value.getOrNull(i)?.let { panelActions.onQuickAction(it) }
             BottomPanelState.Screen.CONFIRM_EXIT -> panelActions.onConfirmExit(i == 0)
-            BottomPanelState.Screen.PERF -> {}
+            BottomPanelState.Screen.PERF, BottomPanelState.Screen.COMPANION -> {}
             else -> panelState.slots.value.getOrNull(i)?.let { panelActions.onSlot(it.number) }
         }
     }
@@ -2524,6 +2541,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         override fun onSelectTab(tab: BottomPanelState.Tab) {
             when (tab) {
                 BottomPanelState.Tab.QUICK -> openPanelQuick()
+                BottomPanelState.Tab.COMPANION -> openPanelScreen(BottomPanelState.Screen.COMPANION)
                 BottomPanelState.Tab.PERF -> openPanelScreen(BottomPanelState.Screen.PERF)
             }
             panelState.activeSlot.value = null
@@ -2610,7 +2628,9 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
             /* Only a black panel eats the waking touch: a dimmed one still
              * shows its tiles, and a tap on one should press it. */
             val wasAsleep = panelState.sleep.value == BottomPanelState.Sleep.BLANK
-            if (!panelState.controllerHere.value && hasPhysicalGamepad()) setPanelController(true)
+            /* Touching the companion (turning the map) leaves the controller on the game. */
+            if (!panelState.controllerHere.value && hasPhysicalGamepad() &&
+                panelState.screen.value != BottomPanelState.Screen.COMPANION) setPanelController(true)
             notePanelActivity()
             return wasAsleep
         }

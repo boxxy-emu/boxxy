@@ -1,0 +1,338 @@
+package com.boxxy.companion.halo
+
+import com.boxxy.companion.GuestRam
+import com.boxxy.companion.GuestRam.phys
+import com.boxxy.companion.GuestRam.u16
+import com.boxxy.companion.GuestRam.u32
+import java.nio.ByteBuffer
+import kotlin.math.acos
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+/*
+ * Halo: Combat Evolved (Xbox, Rev 2 USA) in guest memory.  Verified on the Thor
+ * 2026-12-15 (tools/halo-map/live.py has the same reads, for the Mac viewer):
+ *
+ *  - Tag index at 0x3A6000: (tag array, scenario tag id, -, tag count).  Tag
+ *    entries are 32 bytes: class (reversed) at +0, id at +0xC, name at +0x10,
+ *    data at +0x14.  The scenario tag's name gives the level (levels\c10\c10).
+ *  - The scenario's structure BSPs (sections): reflexive at scenario +0x5A4,
+ *    32-byte entries -- file offset, size, load address, -, ..., sbsp tag id at
+ *    +28.  A section's whole BSP block sits in RAM at its load address while it
+ *    is the loaded one, and the loaded one is the only sbsp tag entry with a
+ *    data pointer.  (Comparing RAM with the BSPs does not work: blocks from
+ *    earlier loads stay behind.)
+ *  - Data arrays carry '@t@d' at +0x28 and their data at +0x34.  "players":
+ *    212-byte datums, the player's unit handle at +0x34.  "object": 12-byte
+ *    entries, the object at +8.  Object +0x0C position, +0x24 facing, +0x4C
+ *    (u16) the cluster -- the room -- it is in.
+ *
+ * The BSP layout (collision BSP at sbsp +0xB0, structure leaves +0xE0,
+ * materials +0xA4, portals +0x154) is the one tools/halo-map/bsp.py reads from
+ * the disc; see the companion-map project notes.
+ */
+
+/** One section of the scenario: its BSP block's size and load address, and its sbsp tag. */
+data class HaloSectionRef(val index: Int, val name: String, val loadAddress: Long, val size: Int,
+                          val tagEntry: Long)
+
+data class HaloSnapshot(
+    val map: String?,
+    val section: HaloSectionRef?,
+    /** The room (cluster) the player is in, or -1. */
+    val cluster: Int,
+    val pos: FloatArray?,
+    val fwd: FloatArray?,
+)
+
+class HaloLive {
+    private var key: Pair<Long, Int>? = null
+    private var tagArray = 0L
+    var map: String? = null; private set
+    var sections: List<HaloSectionRef> = emptyList(); private set
+    private var obj = -1L
+    private var objAt = 0L
+
+    /** The tag name of [tagId], from the tag index. */
+    fun tagName(tagId: Long): String? {
+        val e = GuestRam.read(phys(tagArray) + (tagId and 0xFFFF) * 32, 32) ?: return null
+        return GuestRam.cstr(phys(u32(e, 16)))
+    }
+
+    private fun loadTags(): Boolean {
+        val hdr = GuestRam.read(TAG_INDEX, 16) ?: return false
+        val arr = u32(hdr, 0); val scnr = u32(hdr, 4); val count = hdr.getInt(12)
+        if (count <= 0 || count > 20000) return false
+        if (key == scnr to count) return true
+        tagArray = arr
+        val scnrEntry = GuestRam.read(phys(arr) + (scnr and 0xFFFF) * 32, 32) ?: return false
+        if (u32(scnrEntry, 12) != scnr) return false
+        map = GuestRam.cstr(phys(u32(scnrEntry, 16)))?.substringAfterLast('\\')
+        val scnrData = phys(u32(scnrEntry, 20))
+        val refl = GuestRam.read(scnrData + 0x5A4, 12) ?: return false
+        val n = refl.getInt(0)
+        if (n !in 0..64) return false
+        val list = GuestRam.read(phys(u32(refl, 4)), n * 32) ?: return false
+        sections = (0 until n).map { i ->
+            val tid = u32(list, i * 32 + 28)
+            HaloSectionRef(i, tagName(tid)?.substringAfterLast('\\') ?: "section $i",
+                           u32(list, i * 32 + 8), list.getInt(i * 32 + 4),
+                           phys(arr) + (tid and 0xFFFF) * 32)
+        }
+        key = scnr to count
+        obj = -1L
+        return true
+    }
+
+    private fun findObject(): Long {
+        val ph = GuestRam.read(PLAYERS_HDR, 0x38) ?: return -1
+        val oh = GuestRam.read(OBJECT_HDR, 0x38) ?: return -1
+        if (!named(ph, "players") || !named(oh, "object")) return -1
+        val datum = GuestRam.read(phys(u32(ph, 0x34)), 0x38) ?: return -1
+        val handle = u32(datum, 0x34)
+        if (handle == 0xFFFFFFFFL) return -1                 // no unit: dead, or a cutscene
+        val entry = GuestRam.read(phys(u32(oh, 0x34)) + (handle and 0xFFFF) * 12, 12) ?: return -1
+        return phys(u32(entry, 8))
+    }
+
+    private fun named(b: ByteBuffer, name: String): Boolean {
+        for (i in name.indices) if (b.get(i).toInt() != name[i].code) return false
+        return b.get(name.length).toInt() == 0 && b.getInt(0x28) == SIGNATURE
+    }
+
+    fun tick(): HaloSnapshot? {
+        // Reloads the level's tables when the tag index changes (a new level, or a load).
+        if (!loadTags()) { key = null; return null }
+        val loaded = sections.filter { s ->
+            GuestRam.read(s.tagEntry + 20, 4)?.let { u32(it, 0) != 0L } == true
+        }
+        val section = loaded.singleOrNull()
+        val now = System.currentTimeMillis()
+        if (obj < 0 || now - objAt > 2000) { obj = findObject(); objAt = now }
+        if (obj < 0) return HaloSnapshot(map, section, -1, null, null)
+        val o = GuestRam.read(obj, 0x50) ?: return HaloSnapshot(map, section, -1, null, null)
+        val pos = floatArrayOf(o.getFloat(0x0C), o.getFloat(0x10), o.getFloat(0x14))
+        val fwd = floatArrayOf(o.getFloat(0x24), o.getFloat(0x28), o.getFloat(0x2C))
+        if (pos.any { it.isNaN() || it > 1e5f || it < -1e5f }) return HaloSnapshot(map, section, -1, null, null)
+        val cluster = u16(o, 0x4C).let { if (it == 0xFFFF) -1 else it }
+        return HaloSnapshot(map, section, cluster, pos, fwd)
+    }
+
+    companion object {
+        const val TAG_INDEX = 0x3A6000L
+        const val PLAYERS_HDR = 0x213C50L
+        const val OBJECT_HDR = 0xB9370L
+        private const val SIGNATURE = 0x64407440       // '@t@d'
+    }
+}
+
+/**
+ * One section's geometry, from its collision BSP, as the Mac export builds it
+ * (tools/halo-map/export.py): vertices, edges with the angle between their two
+ * faces, and the faces as triangles -- each with the rooms (clusters) it
+ * borders, how much it faces up, and a material class.
+ *
+ * A face often borders several rooms (a floor running through a doorway), so
+ * faces carry a room *set*: an index into [roomSets].
+ */
+class HaloSection(
+    val ref: HaloSectionRef,
+    val verts: FloatArray,
+    /** Edge vertex pairs. */
+    val eidx: IntArray,
+    /** Angle between the two faces, degrees (180 at an open edge). */
+    val eang: IntArray,
+    /** Each face's normal z x100, two per edge. */
+    val eup: IntArray,
+    /** Each face's room set ([NO_ROOMS] none), two per edge. */
+    val ecl: IntArray,
+    /** Each face's material class, two per edge. */
+    val emat: IntArray,
+    val tri: IntArray,
+    val triUp: IntArray,
+    /** Each triangle's room set. */
+    val triCl: IntArray,
+    val triMat: IntArray,
+    val clusters: Int,
+    /** The distinct sets of rooms faces border, each sorted. */
+    val roomSets: Array<IntArray>,
+) {
+    val edges get() = eang.size
+    val tris get() = triUp.size
+
+    /** Per room: min x, y, z, max x, y, z (empty: min > max). */
+    val roomBox = FloatArray(clusters * 6).also { b ->
+        for (c in 0 until clusters) { for (k in 0..2) { b[c*6+k] = Float.MAX_VALUE; b[c*6+3+k] = -Float.MAX_VALUE } }
+        for (t in 0 until tris) {
+            val rs = triCl[t]; if (rs < 0) continue
+            for (c in roomSets[rs]) for (k in 0..2) { val v = tri[3*t+k]
+                for (a in 0..2) { val x = verts[3*v+a]
+                    if (x < b[c*6+a]) b[c*6+a] = x
+                    if (x > b[c*6+3+a]) b[c*6+3+a] = x } }
+        }
+    }
+
+    fun roomDiagonal(c: Int): Float {
+        if (c !in 0 until clusters || roomBox[c*6] > roomBox[c*6+3]) return 0f
+        val dx = roomBox[c*6+3] - roomBox[c*6]; val dy = roomBox[c*6+4] - roomBox[c*6+1]
+        val dz = roomBox[c*6+5] - roomBox[c*6+2]
+        return sqrt(dx*dx + dy*dy + dz*dz)
+    }
+
+    /** The level's outside: rooms too big to be anywhere you walk.  Never drawn. */
+    val boundary = BooleanArray(clusters) { roomDiagonal(it) > 800f }
+
+    /** Whether any room of set [rs] passes [f] (false for [NO_ROOMS]). */
+    inline fun anyRoom(rs: Int, f: (Int) -> Boolean): Boolean {
+        if (rs !in roomSets.indices) return false
+        for (c in roomSets[rs]) if (f(c)) return true
+        return false
+    }
+
+    /** Natural ground anywhere: an outdoor level (coarser edges read better there). */
+    val outdoor = triMat.any { it == NATURAL }
+
+    companion object {
+        const val NO_ROOMS = -1
+        const val OTHER = 0; const val NATURAL = 1; const val WATER = 2; const val INVISIBLE = 3; const val GLASS = 4
+
+        // Halo's global material types (collision material +18).
+        private val NATURAL_TYPES = setOf(0, 1, 2, 3, 29, 31)      // dirt, sand, stone, snow, leaves, ice
+        private val STRUCTURE_WORDS = listOf("ladder", "stair", "bridge", "ceramic", "engine")
+        private const val WATER_TYPE = 28; private const val GLASS_TYPE = 9
+
+        /** Build [ref]'s geometry from its BSP block in guest RAM; null if it does not parse. */
+        fun load(live: HaloLive, ref: HaloSectionRef): HaloSection? = try {
+            parse(live, ref)
+        } catch (e: IndexOutOfBoundsException) { null }
+
+        private fun parse(live: HaloLive, ref: HaloSectionRef): HaloSection? {
+            if (ref.size <= 0 || ref.size > 32 shl 20) return null
+            val b = GuestRam.read(phys(ref.loadAddress), ref.size) ?: return null
+            fun v(va: Long): Int = (va - ref.loadAddress).toInt()
+            val sb = v(u32(b, 0))
+            val e = v(u32(b, sb + 0xB4))
+            val blockN = IntArray(8) { b.getInt(e + it * 12) }
+            val blockAt = IntArray(8) { v(u32(b, e + it * 12 + 4)) }
+            val nPlanes = blockN[1]; val pAt = blockAt[1]
+            val ns = blockN[5]; val sAt = blockAt[5]
+            val ne = blockN[6]; val eAt = blockAt[6]
+            val nv = blockN[7]; val vAt = blockAt[7]
+            fun planeN(s: Int, k: Int): Float {
+                val p = u32(b, sAt + s * 12)
+                val n = b.getFloat(pAt + ((p and 0x7FFFFFFF).toInt()) * 16 + k * 4)
+                return if (p and 0x80000000L != 0L) -n else n
+            }
+            fun surfMat(s: Int) = u16(b, sAt + s * 12 + 10)
+            if (nPlanes <= 0 || ns <= 0 || ne <= 0 || nv <= 0) return null
+
+            // Surfaces to rooms: each collision leaf's 2D BSP refs lead down to the surfaces
+            // that bound it; the structure leaf alongside it has the room.
+            val leafN = b.getInt(sb + 0xE0); val leafAt = v(u32(b, sb + 0xE4))
+            val leafCluster = IntArray(leafN) { u16(b, leafAt + it * 16 + 8) }
+            val clusters = (leafCluster.maxOrNull() ?: -1) + 1
+            val surfRooms = arrayOfNulls<IntArray>(ns)           // small sorted sets; usually one room
+            val cleafN = blockN[2]; val clAt = blockAt[2]; val refAt = blockAt[3]; val refN = blockN[3]
+            val nodeAt = blockAt[4]; val nodeN = blockN[4]
+            val stack = IntArray(4096)
+            for (li in 0 until minOf(cleafN, leafN)) {
+                val cl = leafCluster[li]
+                val cnt = u16(b, clAt + li * 8 + 2); val first = b.getInt(clAt + li * 8 + 4)
+                for (r in first until first + cnt) {
+                    if (r !in 0 until refN) continue
+                    var sp = 0; stack[sp++] = b.getInt(refAt + r * 8 + 4)
+                    while (sp > 0) {
+                        val n = stack[--sp]
+                        if (n < 0) {                                       // high bit: a surface
+                            val s = n and 0x7FFFFFFF
+                            if (s < ns && cl < clusters) {
+                                val cur = surfRooms[s]
+                                if (cur == null) surfRooms[s] = intArrayOf(cl)
+                                else if (cl !in cur) surfRooms[s] = (cur + cl).also { it.sort() }
+                            }
+                        } else if (n < nodeN && sp < stack.size - 2) {
+                            stack[sp++] = b.getInt(nodeAt + n * 20 + 12)
+                            stack[sp++] = b.getInt(nodeAt + n * 20 + 16)
+                        }
+                    }
+                }
+            }
+
+            // Each distinct set once; faces refer to it by index.
+            val setIds = HashMap<List<Int>, Int>(); val sets = ArrayList<IntArray>()
+            val surfSet = IntArray(ns) { si ->
+                val r = surfRooms[si] ?: return@IntArray NO_ROOMS
+                setIds.getOrPut(r.asList()) { sets += r; sets.size - 1 }
+            }
+
+            // Material classes, from the collision materials' types and shader names.
+            val matN = b.getInt(sb + 0xA4); val matAt = v(u32(b, sb + 0xA8))
+            val matClass = IntArray(matN) { i ->
+                val leaf = (live.tagName(u32(b, matAt + i * 20 + 12)) ?: "").lowercase().substringAfterLast('\\')
+                val type = u16(b, matAt + i * 20 + 18)
+                when {
+                    "invisible" in leaf -> INVISIBLE
+                    type == WATER_TYPE -> WATER
+                    type == GLASS_TYPE -> GLASS
+                    type in NATURAL_TYPES && STRUCTURE_WORDS.none { it in leaf } -> NATURAL
+                    else -> OTHER
+                }
+            }
+            fun mcls(s: Int) = if (s !in 0 until ns) INVISIBLE else surfMat(s).let { if (it < matN) matClass[it] else OTHER }
+            fun nomat(s: Int) = s !in 0 until ns || surfMat(s) == 0xFFFF
+
+            val verts = FloatArray(nv * 3) { b.getFloat(vAt + (it / 3) * 16 + (it % 3) * 4) }
+            val eidx = ArrayList<Int>(); val eang = ArrayList<Int>(); val eup = ArrayList<Int>()
+            val ecl = ArrayList<Int>(); val emat = ArrayList<Int>()
+            for (i in 0 until ne) {
+                val o = eAt + i * 24
+                val v0 = b.getInt(o); val v1 = b.getInt(o + 4)
+                val ls = b.getInt(o + 16); val rs = b.getInt(o + 20)
+                if (v0 !in 0 until nv || v1 !in 0 until nv) continue
+                if (nomat(ls) && nomat(rs)) continue
+                val lok = ls in 0 until ns; val rok = rs in 0 until ns
+                val ang: Int; val ua: Int; val ub: Int
+                if (lok && rok) {
+                    val d = (planeN(ls, 0) * planeN(rs, 0) + planeN(ls, 1) * planeN(rs, 1) +
+                             planeN(ls, 2) * planeN(rs, 2)).coerceIn(-1f, 1f)
+                    ang = Math.toDegrees(acos(d.toDouble())).roundToInt()
+                    ua = (planeN(ls, 2) * 100).toInt(); ub = (planeN(rs, 2) * 100).toInt()
+                } else {
+                    ang = 180
+                    val s = if (lok) ls else rs
+                    ua = if (s in 0 until ns) (planeN(s, 2) * 100).toInt() else 0; ub = ua
+                }
+                eidx += v0; eidx += v1; eang += minOf(ang, 180); eup += ua; eup += ub
+                ecl += if (lok) surfSet[ls] else NO_ROOMS; ecl += if (rok) surfSet[rs] else NO_ROOMS
+                emat += mcls(ls); emat += mcls(rs)
+            }
+
+            val tri = ArrayList<Int>(); val triUp = ArrayList<Int>(); val triCl = ArrayList<Int>()
+            val triMat = ArrayList<Int>()
+            val loop = IntArray(64)
+            for (s in 0 until ns) {
+                val mat = surfMat(s)
+                if (mat == 0xFFFF) continue
+                val first = b.getInt(sAt + s * 12 + 4)
+                var e2 = first; var n = 0
+                while (n < 64) {
+                    if (e2 !in 0 until ne) break
+                    val o = eAt + e2 * 24
+                    if (b.getInt(o + 16) == s) { loop[n++] = b.getInt(o); e2 = b.getInt(o + 8) }
+                    else { loop[n++] = b.getInt(o + 4); e2 = b.getInt(o + 12) }
+                    if (e2 == first) break
+                }
+                val up = (planeN(s, 2) * 100).toInt()
+                val mk = if (mat < matN) matClass[mat] else OTHER
+                for (k in 1 until n - 1) {
+                    if (loop[0] !in 0 until nv || loop[k] !in 0 until nv || loop[k + 1] !in 0 until nv) continue
+                    tri += loop[0]; tri += loop[k]; tri += loop[k + 1]
+                    triUp += up; triCl += surfSet[s]; triMat += mk
+                }
+            }
+            return HaloSection(ref, verts, eidx.toIntArray(), eang.toIntArray(), eup.toIntArray(),
+                               ecl.toIntArray(), emat.toIntArray(), tri.toIntArray(), triUp.toIntArray(),
+                               triCl.toIntArray(), triMat.toIntArray(), clusters, sets.toTypedArray())
+        }
+    }
+}

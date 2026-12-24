@@ -1,0 +1,325 @@
+package com.boxxy.companion.halo
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.boxxy.R
+import com.boxxy.companion.GameCompanion
+import kotlin.math.sqrt
+
+/**
+ * Halo's companion: a map of the loaded section, revealed room by room as the
+ * player goes, in the hologram look of Halo's own HUD.
+ *
+ * A thread reads the game ~10 times a second ([HaloLive]): level, section,
+ * room, position, facing.  A new section's geometry is built from its BSP in
+ * RAM ([HaloSection.load]); entering a room reveals all of it, except the huge
+ * outdoor areas, which appear within [SIGHT] of where the player has been.
+ * What has been revealed is kept per section, and between sessions ([RevealStore]).
+ * Holding a finger on the map offers to clear it.
+ */
+class HaloCompanion(private val context: Context) : GameCompanion {
+    override val tabTitle = "Map"
+    override val tabIcon = R.drawable.ic_panel_map
+
+    private val model = HaloMapModel().also { it.onLongPress = { main.post { askClear.value = true } } }
+    private val main = Handler(Looper.getMainLooper())
+    private val level = mutableStateOf("")
+    private val area = mutableStateOf("")
+    private val status = mutableStateOf("Waiting for Halo to load a level")
+    private val askClear = mutableStateOf(false)
+    private val store = RevealStore(java.io.File(context.filesDir, "companion/halo"))
+    /** A clear asked for from the UI, done on the map thread: [CLEAR_AREA] or [CLEAR_ALL]. */
+    @Volatile private var clearRequest = 0
+
+    @Volatile private var running = false
+    private var thread: Thread? = null
+
+    /** Revealed rooms and seen vertices, per "map/section". */
+    private class Reveal(val rooms: BooleanArray, val seen: BooleanArray) {
+        constructor(clusters: Int, verts: Int) : this(BooleanArray(clusters), BooleanArray(verts))
+        var lastSight: FloatArray? = null
+        /** Changed since last saved. */
+        var dirty = false
+        var savedAt = 0L
+    }
+
+    private fun reveal(key: String, sec: HaloSection): Reveal = reveals.getOrPut(key) {
+        val clusters = sec.clusters; val verts = sec.verts.size / 3
+        store.load(key, clusters, verts)?.let { Reveal(it.rooms, it.seen) } ?: Reveal(clusters, verts)
+    }
+
+    private fun saveDirty(force: Boolean) {
+        val now = System.currentTimeMillis()
+        for ((key, r) in reveals) if (r.dirty && (force || now - r.savedAt > SAVE_EVERY_MS)) {
+            store.save(key, r.rooms, r.seen); r.dirty = false; r.savedAt = now
+        }
+    }
+    private val reveals = HashMap<String, Reveal>()
+
+    override fun start() {
+        if (running) return
+        running = true
+        thread = Thread({ loop() }, "halo-map").apply { isDaemon = true; start() }
+    }
+
+    override fun stop() {
+        running = false
+        // The thread saves what it has on its way out; give it a moment to.
+        thread?.let { it.interrupt(); try { it.join(500) } catch (_: InterruptedException) {} }
+        thread = null
+    }
+
+    private fun loop() {
+        val live = HaloLive()
+        var section: HaloSection? = null
+        var lastPos: FloatArray? = null
+        var key: String? = null
+        try { while (running) {
+            try {
+                when (clearRequest) {
+                    CLEAR_AREA -> key?.let { reveals.remove(it); store.delete(it) }
+                    CLEAR_ALL -> { reveals.clear(); store.deleteAll() }
+                }
+                if (clearRequest != 0) { clearRequest = 0; model.scene = null; lastPos = null }
+                val snap = live.tick()
+                if (snap == null) {
+                    post("", "", "Waiting for Halo to load a level")
+                } else {
+                    val ref = snap.section
+                    if (ref != null && (section == null || section.ref != ref)) {
+                        val t0 = System.nanoTime()
+                        section = HaloSection.load(live, ref)
+                        Log.i(TAG, "section ${snap.map}/${ref.name}: " + (section?.let {
+                            "${it.tris} faces, ${it.edges} edges, ${it.clusters} rooms" } ?: "did not parse") +
+                            " in ${(System.nanoTime() - t0) / 1_000_000} ms")
+                        model.scene = null
+                        lastPos = null
+                    }
+                    val sec = section?.takeIf { ref != null && it.ref == ref && it.tris > 0 }
+                    if (snap.map == "ui") {                      // the main menu is a level too, with nothing in it
+                        model.scene = null; model.changed()
+                        post("", "", "Waiting for a level")
+                    } else if (sec == null) {
+                        post(levelName(snap.map), "", if (ref == null) "Loading…" else "No map for this area")
+                    } else {
+                        key = "${snap.map}/${sec.ref.name}"
+                        val r = reveal(key, sec)
+                        var rebuild = model.scene?.section !== sec
+                        val pos = snap.pos
+                        if (pos != null) {
+                            val c = snap.cluster
+                            if (c in 0 until sec.clusters && !r.rooms[c] && !sec.boundary[c]) {
+                                r.rooms[c] = true
+                                if (sec.roomDiagonal(c) < BIG_ROOM) revealRoomGround(sec, r, c)
+                                rebuild = true; r.dirty = true
+                            }
+                            // Out in a huge outdoor area: the ground around the player, as they move.
+                            if (c in 0 until sec.clusters && sec.roomDiagonal(c) >= BIG_ROOM &&
+                                (r.lastSight == null || dist(r.lastSight!!, pos) > 1.5f)) {
+                                revealSight(sec, r, pos); r.lastSight = pos.copyOf(); rebuild = true; r.dirty = true
+                            }
+                        }
+                        if (rebuild) {
+                            model.scene = buildScene(sec, r)
+                            Log.i(TAG, "rooms ${r.rooms.count { it }} revealed (in ${snap.cluster}) at " +
+                                  pos?.joinToString { "%.1f".format(it) } + ": " +
+                                  "${model.scene!!.lines.size / 2} edges, ${model.scene!!.depth.size / 3} faces")
+                        }
+                        val moved = pos != null && (lastPos == null || dist(lastPos, pos) > 0.01f)
+                        model.pos = pos; model.fwd = snap.fwd
+                        if (rebuild || moved) { model.changed(); lastPos = pos?.copyOf() }
+                        post(levelName(snap.map), areaName(snap.map, sec.ref.name),
+                             if (pos == null) "No player right now" else "")
+                    }
+                }
+                saveDirty(force = false)
+                Thread.sleep(100)
+            } catch (e: InterruptedException) {
+                return
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "map update failed", e)
+                try { Thread.sleep(500) } catch (_: InterruptedException) { return }
+            }
+        } } finally {
+            saveDirty(force = true)
+        }
+    }
+
+    private fun post(l: String, a: String, s: String) {
+        if (level.value == l && area.value == a && status.value == s) return
+        main.post { level.value = l; area.value = a; status.value = s }
+    }
+
+    private fun revealRoomGround(sec: HaloSection, r: Reveal, c: Int) {
+        for (t in 0 until sec.tris) if (sec.anyRoom(sec.triCl[t]) { it == c }) for (k in 0..2) r.seen[sec.tri[3*t+k]] = true
+    }
+
+    private fun revealSight(sec: HaloSection, r: Reveal, p: FloatArray) {
+        val v = sec.verts
+        for (i in 0 until v.size / 3) {
+            val dx = v[3*i] - p[0]; val dy = v[3*i+1] - p[1]; val dz = v[3*i+2] - p[2]
+            if (dx*dx + dy*dy + dz*dz * 4 <= SIGHT * SIGHT) r.seen[i] = true    // height counts double
+        }
+    }
+
+    /** The edges and faces of what has been revealed; the Mac viewer's rebuild(). */
+    private fun buildScene(sec: HaloSection, r: Reveal): HaloMapScene {
+        val minAngle = if (sec.outdoor) 50 else 30
+        fun hidden(m: Int) = m == HaloSection.WATER || m == HaloSection.INVISIBLE
+        fun low(m: Int) = m == HaloSection.NATURAL || hidden(m)
+        // A face shows once any room it borders has been visited; never if it only borders the outside.
+        fun roomOn(rs: Int) = sec.anyRoom(rs) { !sec.boundary[it] && r.rooms[it] }
+        fun out(rs: Int) = !sec.anyRoom(rs) { !sec.boundary[it] }
+        val lines = IntList(); val walls = IntList(); val floors = IntList(); val depth = IntList()
+        for (e in 0 until sec.edges) {
+            if (sec.eang[e] < minAngle) continue
+            val ua = sec.eup[2*e]; val ub = sec.eup[2*e+1]
+            if (ua < CEILING && ub < CEILING) continue                        // cutaway: no ceilings
+            val ma = sec.emat[2*e]; val mb = sec.emat[2*e+1]
+            if (hidden(ma) && hidden(mb)) continue
+            val a = sec.ecl[2*e]; val b = sec.ecl[2*e+1]
+            if (out(a) && out(b)) continue
+            val i0 = sec.eidx[2*e]; val i1 = sec.eidx[2*e+1]
+            if (low(ma) && low(mb)) { if (r.seen[i0] && r.seen[i1]) lines.add(i0, i1) }
+            else if (roomOn(a) || roomOn(b)) lines.add(i0, i1)
+        }
+        for (t in 0 until sec.tris) {
+            val c = sec.triCl[t]; val up = sec.triUp[t]; val mk = sec.triMat[t]
+            if (out(c) || up < CEILING || mk >= HaloSection.WATER) continue
+            val k0 = sec.tri[3*t]; val k1 = sec.tri[3*t+1]; val k2 = sec.tri[3*t+2]
+            val on = if (mk == HaloSection.NATURAL) r.seen[k0] && r.seen[k1] && r.seen[k2] else roomOn(c)
+            if (!on) continue
+            (if (up > FLOOR) floors else walls).add(k0, k1, k2)
+            depth.add(k0, k1, k2)
+        }
+        return HaloMapScene(sec, lines.toArray(), walls.toArray(), floors.toArray(), depth.toArray())
+    }
+
+    @Composable
+    override fun Content() {
+        val cyan = Color(0xFF4FD8FF)
+        Column(Modifier.fillMaxSize()) {
+            // Halo's HUD look: thin cyan frame, spaced capitals.
+            Row(verticalAlignment = Alignment.Bottom, modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
+                Text(level.value.uppercase(), style = HUD.copy(fontSize = 17.sp, color = cyan),
+                     modifier = Modifier.weight(1f))
+                Text(area.value.uppercase(), style = HUD.copy(fontSize = 12.sp, color = cyan.copy(alpha = 0.7f)))
+            }
+            Spacer(Modifier.height(6.dp))
+            val shape = RoundedCornerShape(6.dp)
+            Box(Modifier.weight(1f).fillMaxWidth().clip(shape)
+                    .border(BorderStroke(1.dp, cyan.copy(alpha = 0.45f)), shape)
+                    .background(Color(0xFF04070D))) {
+                AndroidView(factory = { HaloMapView(it, model) }, modifier = Modifier.fillMaxSize())
+                if (status.value.isNotEmpty()) {
+                    Text(status.value, style = HUD.copy(fontSize = 13.sp, color = cyan.copy(alpha = 0.8f)),
+                         modifier = Modifier.align(Alignment.Center))
+                }
+                if (askClear.value) ClearPrompt(cyan)
+            }
+        }
+    }
+
+    /** Held finger on the map: clear what has been explored, here or everywhere. */
+    @Composable
+    private fun ClearPrompt(cyan: Color) {
+        val dismiss = { askClear.value = false }
+        Box(Modifier.fillMaxSize().background(Color(0xE004070D))
+                .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = dismiss),
+            contentAlignment = Alignment.Center) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("CLEAR EXPLORED MAP", style = HUD.copy(fontSize = 15.sp, color = cyan))
+                Spacer(Modifier.height(14.dp))
+                @Composable fun choice(label: String, act: () -> Unit) {
+                    val shape = RoundedCornerShape(4.dp)
+                    Box(Modifier.padding(vertical = 5.dp).width(220.dp).clip(shape)
+                            .border(BorderStroke(1.dp, cyan.copy(alpha = 0.6f)), shape)
+                            .background(cyan.copy(alpha = 0.08f))
+                            .clickable { act(); dismiss() }
+                            .padding(vertical = 10.dp),
+                        contentAlignment = Alignment.Center) {
+                        Text(label, style = HUD.copy(fontSize = 13.sp, color = cyan))
+                    }
+                }
+                if (area.value.isNotEmpty()) choice("THIS AREA") { clearRequest = CLEAR_AREA }
+                choice("ALL OF HALO") { clearRequest = CLEAR_ALL }
+                choice("CANCEL") {}
+            }
+        }
+    }
+
+    private class IntList {
+        private var a = IntArray(1024); var size = 0; private set
+        fun add(vararg v: Int) {
+            if (size + v.size > a.size) a = a.copyOf(maxOf(a.size * 2, size + v.size))
+            for (x in v) a[size++] = x
+        }
+        fun toArray(): IntArray = a.copyOf(size)
+    }
+
+    companion object {
+        const val GAME_KEY = "t4d530004"                  // Halo: Combat Evolved
+        private const val TAG = "halo-map"
+        private const val CEILING = -70; private const val FLOOR = 70   // face normal z x100
+        private const val BIG_ROOM = 150f                 // rooms larger than this reveal by sight
+        private const val SIGHT = 30f
+        private const val SAVE_EVERY_MS = 3000L
+        private const val CLEAR_AREA = 1; private const val CLEAR_ALL = 2
+
+        private val HUD = TextStyle(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Medium,
+                                    letterSpacing = 2.sp)
+
+        private fun dist(a: FloatArray, b: FloatArray): Float {
+            val dx = a[0] - b[0]; val dy = a[1] - b[1]; val dz = a[2] - b[2]
+            return sqrt(dx*dx + dy*dy + dz*dz)
+        }
+
+        private val LEVELS = mapOf(
+            "a10" to "The Pillar of Autumn", "a30" to "Halo", "a50" to "The Truth and Reconciliation",
+            "b30" to "The Silent Cartographer", "b40" to "Assault on the Control Room",
+            "c10" to "343 Guilty Spark", "c20" to "The Library", "c40" to "Two Betrayals",
+            "d20" to "Keyes", "d40" to "The Maw",
+        )
+
+        fun levelName(map: String?): String = map?.let { LEVELS[it] ?: it } ?: ""
+
+        /** "c10_interiora" -> "Interior A"; other names lose the level prefix. */
+        fun areaName(map: String?, section: String): String {
+            val s = if (map != null) section.removePrefix(map).trimStart('_') else section
+            val m = Regex("^(interior|exterior)([a-z])$").find(s)
+            return if (m != null) "${m.groupValues[1].replaceFirstChar { it.uppercase() }} ${m.groupValues[2].uppercase()}"
+                   else s.replace('_', ' ')
+        }
+    }
+}

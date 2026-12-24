@@ -167,6 +167,10 @@ object NativeInterface {
      */
     external fun loadState(name: String): String?
 
+    /** Game companions: guest RAM from [addr] into the direct buffer [out] (its
+     *  first [len] bytes).  False outside RAM or before the machine exists. */
+    external fun readGuestRam(addr: Long, out: java.nio.ByteBuffer, len: Int): Boolean
+
     /** Diagnostics (debuggable builds only): copy of guest physical memory. */
     external fun debugReadPhys(addr: Long, len: Int): ByteArray?
 
