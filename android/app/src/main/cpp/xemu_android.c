@@ -873,6 +873,20 @@ void xemu_android_set_widescreen_live(bool enabled) {
     bql_unlock();
 }
 
+/*
+ * A save state carries the EEPROM, so loading one made with the other
+ * widescreen setting switched the Xbox's back -- and the app, which follows
+ * the Xbox's setting (the dashboard can change it), then saved that as the
+ * player's: a Quick Resume point from before turning widescreen on turned it
+ * off again at every launch.  The setting is Boxxy's; a load must not change
+ * it.  A game reads it at boot, so one already running is unaffected.
+ */
+void xemu_android_reapply_widescreen(void) {
+    if (s_widescreen_pref >= 0) {
+        xemu_android_set_widescreen_live(s_widescreen_pref == 1);
+    }
+}
+
 /* Called from qemu_init (system/vl.c) after the EEPROM exists and before
  * the machine reads it. */
 void xemu_android_prepare_eeprom(const char *path) {
