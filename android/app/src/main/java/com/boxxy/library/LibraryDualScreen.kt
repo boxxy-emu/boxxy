@@ -8,10 +8,33 @@ import android.view.Display
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.MutableState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.lifecycle.setViewTreeLifecycleOwner
@@ -39,14 +62,21 @@ import com.boxxy.ui.theme.XemuTheme
 class LibraryPresentation(
     private val activity: ComponentActivity,
     display: Display,
-    private val content: MutableState<(@Composable () -> Unit)?>,
+    /** Shown while the library is not on top (Settings): see [LowerScreenHost]. */
+    private val backdrop: @Composable () -> Unit,
 ) : Presentation(activity, display) {
 
-    /** Whether a card in the list has controller focus. */
-    var hasCardFocus: () -> Boolean = { true }
-    /** Gives controller focus to the selected (highlighted) card. */
-    var focusSelected: () -> Unit = {}
     private var composeView: ComposeView? = null
+
+    /** While the library is not on top, this window shows the dimmed
+     *  backdrop and must not take the controller from the top screen:
+     *  not focusable (touches are still swallowed by the backdrop, so they
+     *  never reach the launcher behind). */
+    fun setInteractive(on: Boolean) {
+        val w = window ?: return
+        if (on) w.clearFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+        else w.addFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+    }
 
     /** Controller focus to the selected card.  This window may still be in
      *  touch mode, where a focus request is refused: leave it first. */
@@ -56,6 +86,9 @@ class LibraryPresentation(
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        /* Not the library (Settings is on top): the top screen has the
+         * controller, whichever display was touched last. */
+        if (libraryContent.value == null) return activity.dispatchKeyEvent(event)
         if (event.keyCode !in NAV_KEYS) return super.dispatchKeyEvent(event)
         if (event.action == KeyEvent.ACTION_DOWN && !hasCardFocus()) focusSelectedFromTouch()
         /* Compose clicks on DPAD_CENTER, not BUTTON_A.  Unhandled, the
@@ -83,7 +116,8 @@ class LibraryPresentation(
                 XemuTheme {
                     Surface(color = MaterialTheme.colorScheme.background,
                             modifier = Modifier.fillMaxSize()) {
-                        content.value?.invoke()
+                        val live = libraryContent.value
+                        if (live != null) live() else backdrop()
                     }
                 }
             }
@@ -93,6 +127,16 @@ class LibraryPresentation(
     companion object {
         /** The one showing, for key forwarding from the activity. */
         var showing: LibraryPresentation? = null
+
+        /** The library's live card list, set while the library screen is
+         *  composed; null on any other screen (Settings), where the window
+         *  shows its dimmed backdrop instead of closing -- which used to
+         *  uncover the Thor's own launcher. */
+        val libraryContent = androidx.compose.runtime.mutableStateOf<(@Composable () -> Unit)?>(null)
+        /** Whether a card in the list has controller focus. */
+        var hasCardFocus: () -> Boolean = { true }
+        /** Gives controller focus to the selected (highlighted) card. */
+        var focusSelected: () -> Unit = {}
 
         /** The lower screen, when dual-screen mode is on and one exists. */
         fun companionDisplay(context: Context): Display? {
@@ -115,8 +159,94 @@ class LibraryPresentation(
          *  Back stays with the activity (it navigates the library's screens). */
         fun forwardKey(event: KeyEvent): Boolean {
             val p = showing ?: return false
-            if (!p.isShowing || event.keyCode !in NAV_KEYS) return false
+            if (!p.isShowing || libraryContent.value == null || event.keyCode !in NAV_KEYS) return false
             return p.dispatchKeyEvent(event)
         }
+    }
+}
+
+/**
+ * Owns the lower-screen window for as long as dual-screen mode is on and the
+ * app is in front, across screens: the library's live cards while it is on
+ * top ([LibraryPresentation.libraryContent]), and on any other screen
+ * (Settings) a dimmed, untouchable copy of them.  It used to belong to the
+ * library screen and close with it, which uncovered the Thor's launcher on
+ * the lower screen whenever Settings opened.
+ */
+@Composable
+fun LowerScreenHost(activity: ComponentActivity, libraryViewModel: LibraryViewModel) {
+    val games by libraryViewModel.games.collectAsState()
+    val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
+    var started by remember { mutableStateOf(true) }
+    var resumes by remember { mutableIntStateOf(0) }
+    DisposableEffect(lifecycleOwner) {
+        val obs = LifecycleEventObserver { _, e ->
+            when (e) {
+                Lifecycle.Event.ON_START -> started = true
+                Lifecycle.Event.ON_STOP -> started = false
+                Lifecycle.Event.ON_RESUME -> resumes++   // the setting may have changed
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
+    val display = remember(resumes) { LibraryPresentation.companionDisplay(activity) }
+    val show = display != null && started && games.isNotEmpty()
+    DisposableEffect(show, display?.displayId) {
+        var p: LibraryPresentation? = null
+        if (show) {
+            p = LibraryPresentation(activity, display!!) { LibraryBackdrop(libraryViewModel) }
+            try {
+                p.show()
+                LibraryPresentation.showing = p
+            } catch (e: android.view.WindowManager.InvalidDisplayException) {
+                p = null
+            }
+        }
+        onDispose {
+            p?.dismiss()
+            if (LibraryPresentation.showing === p) LibraryPresentation.showing = null
+        }
+    }
+    val onLibrary = LibraryPresentation.libraryContent.value != null
+    SideEffect { LibraryPresentation.showing?.setInteractive(onLibrary) }
+}
+
+/** The lower screen while Settings is open: the card row as it was, dimmed,
+ *  every touch swallowed. */
+@Composable
+private fun LibraryBackdrop(libraryViewModel: LibraryViewModel) {
+    val games by libraryViewModel.games.collectAsState()
+    val selected by libraryViewModel.selectedUri.collectAsState()
+    val index = games.indexOfFirst { it.uri == selected }.coerceAtLeast(0)
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        BoxWithConstraints(Modifier.fillMaxWidth().fillMaxHeight(0.8f)) {
+            val cardWidth = maxHeight * 0.75f
+            /* The selected card in the middle, as the carousel leaves it. */
+            val side = ((maxWidth - cardWidth) / 2).coerceAtLeast(0.dp)
+            val state = rememberLazyListState(initialFirstVisibleItemIndex = index)
+            LazyRow(
+                state = state,
+                userScrollEnabled = false,
+                contentPadding = PaddingValues(horizontal = side, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                items(games, key = { it.uri.toString() }) { game ->
+                    GameCard(game = game, onClick = {}, highlighted = game.uri == selected)
+                }
+            }
+        }
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.6f))
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) awaitPointerEvent().changes.forEach { it.consume() }
+                    }
+                }
+        )
     }
 }

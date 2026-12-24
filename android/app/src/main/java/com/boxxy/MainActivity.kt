@@ -194,6 +194,8 @@ class MainActivity : ComponentActivity() {
                 com.boxxy.update.UpdateDialog()
                 val navController = rememberNavController()
                 val startDest = if (settingsViewModel.isSetupComplete) "library" else "setup"
+                /* The lower screen in dual-screen mode, across every screen. */
+                com.boxxy.library.LowerScreenHost(this@MainActivity, libraryViewModel)
                 NavHost(navController = navController, startDestination = startDest) {
                     composable("setup") {
                         SetupScreen(navController, settingsViewModel)

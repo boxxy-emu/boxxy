@@ -524,49 +524,43 @@ fun GameLibraryScreen(
     /* Back (the gesture, or B with the top screen in charge) closes it too. */
     androidx.activity.compose.BackHandler(enabled = optionsTarget != null) { closeOptions() }
 
-    /* Dual screen: the cards go to the lower screen's window. */
-    val bottomContent = remember { mutableStateOf<(@Composable () -> Unit)?>(null) }
-    SideEffect {
-        bottomContent.value = if (useDual) {
-            {
-                /* A 1240x1080 touchscreen: one row at full height would show
-                 * two cards, so it is kept to about three-quarters. */
-                Box(Modifier.fillMaxSize()) {
-                    Column(Modifier.fillMaxSize()) {
-                        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                            cards(Modifier.fillMaxWidth()
-                                      .fillMaxHeight(if (gridRows == 1) 0.8f else 1f))
-                        }
-                        hintBar(false)
-                    }
-                    optionsPanel()
+    /* Dual screen: the cards go to the lower screen's window, which
+     * MainActivity's LowerScreenHost owns: it stays up (dimmed) while
+     * Settings is open, so here the library only fills it while it is on top. */
+    val bottomContent: @Composable () -> Unit = {
+        /* A 1240x1080 touchscreen: one row at full height would show
+         * two cards, so it is kept to about three-quarters. */
+        Box(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize()) {
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    cards(Modifier.fillMaxWidth()
+                              .fillMaxHeight(if (gridRows == 1) 0.8f else 1f))
                 }
+                hintBar(false)
             }
-        } else null
+            optionsPanel()
+        }
     }
-    DisposableEffect(useDual, started, dualDisplay?.displayId) {
-        var p: LibraryPresentation? = null
-        if (useDual && started) {
-            p = LibraryPresentation(activity!!, dualDisplay!!, bottomContent)
+    SideEffect {
+        LibraryPresentation.libraryContent.value = if (useDual) bottomContent else null
+    }
+    DisposableEffect(useDual, started) {
+        val on = useDual && started
+        if (on) {
             /* While the options panel is open, it has the controller. */
-            p.hasCardFocus = { if (optionsTarget != null) optionsHasFocus else focusedKey != null }
-            p.focusSelected = {
+            LibraryPresentation.hasCardFocus =
+                { if (optionsTarget != null) optionsHasFocus else focusedKey != null }
+            LibraryPresentation.focusSelected = {
                 /* Not composed if scrolled out of view: nothing to focus. */
                 try { (if (optionsTarget != null) optionsFocus else selectedFocus).requestFocus() }
                 catch (_: IllegalStateException) {}
-            }
-            try {
-                p.show()
-                LibraryPresentation.showing = p
-            } catch (e: android.view.WindowManager.InvalidDisplayException) {
-                p = null
             }
         }
         /* The controller drives the lower list, so nothing on the top screen
          * may take focus: otherwise the first D-pad press only takes it out
          * of touch mode, focusing the top bar's first button, and is eaten. */
         val decor = activity?.window?.decorView as? android.view.ViewGroup
-        val blockFocus = p != null && decor != null
+        val blockFocus = on && decor != null
         val prevFocusability = decor?.descendantFocusability
         if (blockFocus) {
             decor!!.findFocus()?.clearFocus()
@@ -574,8 +568,8 @@ fun GameLibraryScreen(
         }
         onDispose {
             if (blockFocus) decor!!.descendantFocusability = prevFocusability!!
-            p?.dismiss()
-            if (LibraryPresentation.showing === p) LibraryPresentation.showing = null
+            /* Leaving the library (Settings): the lower screen dims. */
+            LibraryPresentation.libraryContent.value = null
         }
     }
 
