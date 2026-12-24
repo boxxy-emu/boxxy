@@ -1,0 +1,10 @@
+#!/bin/sh
+# Boxxy: commits are dated in UTC, and what they add passes repo-checks.sh.
+# (git config core.hooksPath .githooks -- see CLAUDE.md, "Commit checks".)
+if [ "$(date +%z)" != "+0000" ]; then
+    echo "Commit refused: the time zone is $(date +%z), not UTC." >&2
+    echo "Run it with TZ=UTC (for example: TZ=UTC git commit ...)." >&2
+    exit 1
+fi
+bash "$(dirname "$0")/repo-checks.sh" staged || {
+    echo "Commit refused (see above)." >&2; exit 1; }

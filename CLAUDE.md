@@ -280,6 +280,38 @@ $LLVM_AR d build/libsystem.a \
   migration_vfio.c.o
 ```
 
+## Commit checks
+
+Boxxy is a public repository, so every commit is checked before it can be
+committed, pushed or merged. The rules live in `.githooks/repo-checks.sh`, run
+by the git hooks in `.githooks/` and by CI (the "Commit checks" job). Enable
+the hooks once per clone:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+- **UTC dates.** Commit, merge, rebase and cherry-pick with `TZ=UTC` (for
+  example `TZ=UTC git commit`): a local time zone shows where the author lives.
+  The committer date must be `+0000`, and the author date too for your own
+  commits. Upstream commits cherry-picked in keep their own dates.
+- **No-reply identity.** Commit as your GitHub no-reply address.
+- **Nothing private.** No home-folder paths (`/Users/…`, `/home/…`) and no
+  personal email addresses in what a commit adds. Licence texts under
+  `licenses/` may carry their authors' addresses.
+- **No game or system data.** No disc images, XBEs, Halo maps, HDD images,
+  saves or BIOS/MCPX dumps (`.iso .xiso .xbe .map .qcow2 .img .xbx .bin .rom`,
+  outside QEMU's own `pc-bios/`, `tests/` and `roms/`), and no file over 10 MB.
+- **No unfinished experiments.** Mark code that must be reverted before
+  committing (diagnostic logging, A/B switches) with a `/* TEMPORARY */`
+  comment or `DO NOT COMMIT`; the checks refuse to commit it.
+
+`pre-commit` checks the staged changes and the clock; `pre-merge-commit`
+checks the clock (a refused merge leaves its changes in place: finish it with
+`TZ=UTC git commit`); `pre-push` checks every outgoing commit, catching
+anything that skipped the others (rebases, `--no-verify`). CI checks only the
+commits a push or pull request adds, leaving out upstream xemu's own.
+
 ## Key Files
 
 | File | Purpose |

@@ -1,0 +1,8 @@
+#!/bin/sh
+# Boxxy: merge commits are dated in UTC too.  A refused merge leaves its
+# changes in place: finish it with TZ=UTC git commit.
+if [ "$(date +%z)" != "+0000" ]; then
+    echo "Merge commit refused: the time zone is $(date +%z), not UTC." >&2
+    echo "Run it with TZ=UTC (for example: TZ=UTC git merge ...)." >&2
+    exit 1
+fi

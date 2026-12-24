@@ -1,0 +1,22 @@
+#!/bin/sh
+# Boxxy: every commit being pushed passes repo-checks.sh (UTC dates,
+# no-reply identity, no private paths/emails, no game data or large files,
+# no TEMPORARY / DO NOT COMMIT code) -- the backstop for anything that
+# skipped pre-commit (rebases, filter-branch, --no-verify).  Upstream xemu's
+# own commits are left out when the upstream remote is fetched.
+zero=0000000000000000000000000000000000000000
+up=""
+git rev-parse -q --verify upstream/master >/dev/null && up="--not upstream/master"
+fail=0
+while read -r local_ref local_sha remote_ref remote_sha; do
+    [ "$local_sha" = "$zero" ] && continue            # deleting a branch
+    if [ "$remote_sha" = "$zero" ] || ! git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
+        set -- "$local_sha" --not --remotes          # new branch: unpushed commits only
+    else
+        set -- "$remote_sha..$local_sha"
+    fi
+    # shellcheck disable=SC2086
+    bash "$(dirname "$0")/repo-checks.sh" range "$@" $up || fail=1
+done
+[ $fail = 0 ] || echo "Push refused (see above)." >&2
+exit $fail

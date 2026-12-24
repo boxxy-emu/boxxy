@@ -21,21 +21,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  utc-dates:
-    # Boxxy is public: a commit dated in local time shows where its author
-    # lives.  Every commit Boxxy adds must be dated in UTC (+0000), author
-    # and committer, merges included (commit with TZ=UTC).  Only the
-    # commits this push or pull request adds are checked, and upstream
-    # xemu's own commits (merged in from time to time, in their authors'
-    # time zones) are left out.
-    name: Commits dated in UTC
+  commit-checks:
+    # The rules in .githooks/repo-checks.sh, the same ones the git hooks run
+    # (CLAUDE.md, "Commit checks"): UTC dates (Boxxy is public, and a local
+    # time zone shows where its author lives), no-reply identity, no home
+    # paths or personal emails, no game/system data or files over 10 MB, and
+    # no code marked to be reverted first.  Only the commits this push or
+    # pull request adds are checked, and upstream xemu's own commits (merged
+    # in from time to time) are left out.
+    name: Commit checks
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Every new commit is dated +0000
+      - name: Check the new commits
         env:
           BEFORE: ${{ github.event.before }}
           BASE: ${{ github.event.pull_request.base.sha }}
@@ -45,22 +46,15 @@ jobs:
           git fetch --no-tags --quiet https://github.com/xemu-project/xemu.git master
           zero=0000000000000000000000000000000000000000
           if [ -n "$BASE" ]; then
-            range="$BASE..$HEAD_SHA"
+            set -- "$BASE..$HEAD_SHA"
           elif [ -n "$BEFORE" ] && [ "$BEFORE" != "$zero" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
-            range="$BEFORE..$HEAD_SHA"
+            set -- "$BEFORE..$HEAD_SHA"
           else
             # A new branch or tag, a force-push, or a manual run.
-            range="$HEAD_SHA --not origin/main"
+            set -- "$HEAD_SHA" --not origin/main
           fi
-          bad=$(git log --format='%h %ai | %ci | %s' $range --not FETCH_HEAD |
-                grep -Ev '^[0-9a-f]+ [0-9-]+ [0-9:]+ [+]0000 [|] [0-9-]+ [0-9:]+ [+]0000 [|]' || true)
-          n=$(git rev-list --count $range --not FETCH_HEAD)
-          if [ -n "$bad" ]; then
-            echo "::error::Commits must be dated in UTC (+0000), author and committer: commit with TZ=UTC."
-            echo "$bad"
-            exit 1
-          fi
-          echo "All $n new commit(s) are dated in UTC."
+          echo "Checking $(git rev-list --count "$@" --not FETCH_HEAD) new commit(s)."
+          bash .githooks/repo-checks.sh range "$@" --not FETCH_HEAD
 
   apk:
     name: Build APK
