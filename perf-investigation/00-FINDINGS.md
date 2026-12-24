@@ -5651,3 +5651,27 @@ load.
 Fix: run it from a QEMU_CLOCK_REALTIME main-loop timer, which runs only from
 main_loop_wait(), never nested in another block operation.  Rule for the
 port: never do synchronous block I/O from a bottom half.
+
+## CZ. JADE EMPIRE: A BRIGHT LAST COLUMN DURING THE IDLE VIDEO (2026-12-23, OPEN)
+
+Not a performance result; recorded so the ruled-out causes are not re-tried.
+
+User report: a white/coloured bar on the right during Jade Empire's idle
+video (after waiting on the main menu).  Measured on the Thor, 4:3 Auto
+(the game picture is x 240-1680 of 1920):
+
+- It is the game picture's **last Xbox column** (screen x 1677-1679, a
+  linear-filter ramp to x 1680), for the **full height**, one value per frame
+  (seen 46/46/46, 9a, ef, fc grey), changing as the video plays.  Never
+  during the menu; not in KOTOR or JSRF.
+- **Same at 1x and 3x** (1x: ef at x 1679), so not surface scaling.
+- **Not the CX viewport offset:** `debug.xemu.vp_offset` 0 vs 1 in one
+  process, identical (117 vs 117 mean).
+- **Not the final blit:** clamp-to-edge, and the left edge is clean.
+- **Not PVIDEO sampling past the video's edge:** clamping the overlay's
+  `in_st` to its last texel centre in the display shader (vk/display.c)
+  left it unchanged (white, fc, in one frame).  The overlay sampler is
+  REPEAT + linear, which looked guilty but is not the cause here.
+
+Next: log the draws that touch x >= 639 during the video (the CX method)
+to see whether the game draws a 1-px strip or a Boxxy rect is off by one.
