@@ -149,7 +149,7 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** The Xbox's own widescreen setting (EEPROM), written at each launch. */
-    private val _xboxWidescreen = MutableStateFlow(prefs.getBoolean("xbox_widescreen", false))
+    private val _xboxWidescreen = MutableStateFlow(prefs.getBoolean(com.boxxy.emulation.Widescreen.KEY, com.boxxy.emulation.Widescreen.DEFAULT))
     val xboxWidescreen: StateFlow<Boolean> = _xboxWidescreen
 
     fun setXboxWidescreen(value: Boolean) {
@@ -448,8 +448,9 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun refreshFromEmulator() {
         refreshPerfOverlay()
-        _xboxWidescreen.value = prefs.getBoolean("xbox_widescreen", false)
+        _xboxWidescreen.value = prefs.getBoolean(com.boxxy.emulation.Widescreen.KEY, com.boxxy.emulation.Widescreen.DEFAULT)
         _aspectRatio.value = prefs.getInt("aspect_ratio", 1)
+        _surfaceScale.value = prefs.getInt("surface_scale", 1)
     }
 
     fun setOverlayPosition(value: String) {

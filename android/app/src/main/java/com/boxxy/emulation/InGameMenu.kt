@@ -78,6 +78,7 @@ fun InGameMenu(
     initialOverlayLabel: String,
     initialPerfLabel: String,
     initialBrightnessLabel: String,
+    initialResolutionLabel: String,
     initialWidescreenLabel: String,
     exitLabel: String,
     recordingLabel: String,
@@ -88,6 +89,7 @@ fun InGameMenu(
     onCycleOverlay: () -> String,
     onTogglePerf: () -> String,
     onCycleBrightness: () -> String,
+    onCycleResolution: () -> String,
     onToggleWidescreen: () -> String,
     onSaveState: () -> Unit,
     onLoadState: () -> Unit,
@@ -153,6 +155,7 @@ fun InGameMenu(
                 var overlayLabel by remember { mutableStateOf(initialOverlayLabel) }
                 var perfLabel by remember { mutableStateOf(initialPerfLabel) }
                 var brightnessLabel by remember { mutableStateOf(initialBrightnessLabel) }
+                var resolutionLabel by remember { mutableStateOf(initialResolutionLabel) }
                 var widescreenLabel by remember { mutableStateOf(initialWidescreenLabel) }
 
                 MenuSectionLabel("Display")
@@ -171,6 +174,11 @@ fun InGameMenu(
                     value = brightnessLabel,
                     dismissesMenu = false,
                 ) { brightnessLabel = onCycleBrightness() }
+                MenuRow(
+                    label = "Resolution",
+                    value = resolutionLabel,
+                    dismissesMenu = false,
+                ) { resolutionLabel = onCycleResolution() }
                 MenuRow(
                     label = "Aspect ratio",
                     value = widescreenLabel,

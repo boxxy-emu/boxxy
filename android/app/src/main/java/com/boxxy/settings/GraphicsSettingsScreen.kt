@@ -140,16 +140,11 @@ fun GraphicsSettingsScreen(
                     HorizontalDivider()
                     SettingsSwitchRow(
                         label = "Widescreen (16:9)",
-                        subtitle = "The Xbox's own widescreen setting, as on " +
-                                   "a console's dashboard. Games that support " +
-                                   "it draw a true 16:9 picture, shown full " +
-                                   "screen with Auto. Games that do not would " +
-                                   "look stretched -- leave it off for those " +
-                                   "(long-press a game \u2192 Game settings). " +
-                                   "Also in the in-game menu, where the picture " +
-                                   "changes at once and games pick it up when " +
-                                   "they restart. Changing it in the Xbox " +
-                                   "dashboard changes it here too.",
+                        subtitle = "Games that support widescreen fill the " +
+                                   "screen with a true 16:9 picture: natively, " +
+                                   "like Halo 2, or with a widescreen mod, like " +
+                                   "Halo. Every other game stays 4:3, so " +
+                                   "nothing is stretched. Also in the in-game menu.",
                         checked = xboxWidescreen,
                     ) { settingsViewModel.setXboxWidescreen(it) }
                 }
@@ -184,7 +179,8 @@ fun GraphicsSettingsScreen(
             OutlinedCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(12.dp),
                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Multiplies NV2A surface render resolution. Takes effect on next launch.",
+                    Text("Draws games at this multiple of the Xbox\u2019s resolution: sharper, but heavier. " +
+                         "Also in the in-game menu.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                     val scaleOptions = listOf(1 to "1× (Native)", 2 to "2×", 3 to "3×")

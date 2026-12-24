@@ -224,6 +224,7 @@ class BottomPanelState {
     val overlayLabel = mutableStateOf("")
     val perfLabel = mutableStateOf("")
     val brightnessLabel = mutableStateOf("")
+    val resolutionLabel = mutableStateOf("")
     /** NativeInterface.getXboxLiveStatus(), "" while offline (no network). */
     val xboxLive = mutableStateOf("")
     val widescreenLabel = mutableStateOf("")
@@ -264,7 +265,7 @@ class BottomPanelState {
  */
 enum class QuickAction {
     PAUSE, QUICK_SAVE, QUICK_LOAD, QUICK_SLOT, SAVE, LOAD, SCREENSHOT, EXIT,
-    BRIGHTNESS, WIDESCREEN, OVERLAY, PERF_OVERLAY, MAP_CONTROLS,
+    BRIGHTNESS, RESOLUTION, WIDESCREEN, OVERLAY, PERF_OVERLAY, MAP_CONTROLS,
     RECORD, PLAY_RECORDING, BENCH_SAVE;
 
     companion object {
@@ -625,6 +626,7 @@ private fun quickLabel(state: BottomPanelState, a: QuickAction): String {
         QuickAction.SCREENSHOT -> "Screenshot"
         QuickAction.EXIT -> state.exitLabel.value
         QuickAction.BRIGHTNESS -> "Brightness\n${state.brightnessLabel.value}"
+        QuickAction.RESOLUTION -> "Resolution\n${state.resolutionLabel.value}"
         QuickAction.WIDESCREEN -> "Aspect ratio\n${state.widescreenLabel.value}"
         QuickAction.OVERLAY -> "Touch controls\n${state.overlayLabel.value}"
         QuickAction.PERF_OVERLAY -> "Performance\n${state.perfLabel.value}"

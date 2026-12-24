@@ -3,6 +3,8 @@
 #include "exec/cpu-common.h"
 #include "hw/core/cpu.h"
 #include "qemu/main-loop.h"
+#include "qemu/thread.h"
+#include "qemu/atomic.h"
 #include "xemu_android.h"
 #include <sys/system_properties.h>
 #ifdef HAVE_ADRENOTOOLS
@@ -1003,4 +1005,94 @@ bool xemu_android_guest_ram_read(uint64_t addr, void *buf, uint64_t len)
     }
     memcpy(buf, g_guest_ram + addr, len);
     return true;
+}
+
+/*
+ * Game mods: patch the running game's memory (com.boxxy.mods).
+ *
+ * A patch is a guest *virtual* address -- as a game's code and data are
+ * addressed, and as patches are published -- the bytes expected there and the
+ * bytes to write.  It runs as safe work on the vCPU (async_safe_run_on_cpu:
+ * every vCPU stopped, between translated blocks), through cpu_memory_rw_debug,
+ * the gdbstub's path: it walks the guest's page tables and writes through
+ * address_space_write_rom, which invalidates any translated code over those
+ * bytes.  A plain write to the RAM block (as the companions read it) would
+ * leave stale translations of patched code running.
+ *
+ * The caller waits up to two seconds; if the vCPU is busy longer, the job
+ * finishes on its own and frees itself.
+ */
+enum { PATCH_PENDING, PATCH_DONE, PATCH_ABANDONED };
+
+typedef struct PatchJob {
+    uint64_t va;
+    uint32_t len;
+    int check_only;
+    int result;
+    int state;
+    QemuSemaphore sem;
+    uint8_t *expect, *bytes, *current;      /* len each, in one allocation */
+} PatchJob;
+
+static void patch_job_free(PatchJob *j)
+{
+    qemu_sem_destroy(&j->sem);
+    g_free(j);
+}
+
+static void patch_work(CPUState *cpu, run_on_cpu_data data)
+{
+    PatchJob *j = data.host_ptr;
+
+    if (cpu_memory_rw_debug(cpu, j->va, j->current, j->len, false) != 0) {
+        j->result = XEMU_PATCH_UNMAPPED;
+    } else if (memcmp(j->current, j->bytes, j->len) == 0) {
+        j->result = XEMU_PATCH_ALREADY;
+    } else if (memcmp(j->current, j->expect, j->len) != 0) {
+        j->result = XEMU_PATCH_MISMATCH;
+    } else if (j->check_only) {
+        j->result = XEMU_PATCH_READY;
+    } else {
+        j->result = cpu_memory_rw_debug(cpu, j->va, j->bytes, j->len, true) == 0
+                        ? XEMU_PATCH_APPLIED : XEMU_PATCH_UNMAPPED;
+    }
+    if (qatomic_xchg(&j->state, PATCH_DONE) == PATCH_ABANDONED) {
+        patch_job_free(j);
+    } else {
+        qemu_sem_post(&j->sem);
+    }
+}
+
+int xemu_android_patch_guest(uint64_t va, const uint8_t *expect, const uint8_t *bytes,
+                             uint32_t len, bool check_only, uint8_t *current_out)
+{
+    CPUState *cpu;
+    PatchJob *j;
+    int r;
+
+    if (len == 0 || len > 4096 || !xemu_android_qemu_initialized() || !(cpu = first_cpu)) {
+        return XEMU_PATCH_UNAVAILABLE;
+    }
+    j = g_malloc0(sizeof(*j) + 3 * (size_t)len);
+    j->va = va;
+    j->len = len;
+    j->check_only = check_only;
+    j->expect = (uint8_t *)(j + 1);
+    j->bytes = j->expect + len;
+    j->current = j->bytes + len;
+    memcpy(j->expect, expect, len);
+    memcpy(j->bytes, bytes, len);
+    qemu_sem_init(&j->sem, 0);
+    async_safe_run_on_cpu(cpu, patch_work, RUN_ON_CPU_HOST_PTR(j));
+
+    if (qemu_sem_timedwait(&j->sem, 2000) != 0 &&
+        qatomic_xchg(&j->state, PATCH_ABANDONED) != PATCH_DONE) {
+        return XEMU_PATCH_BUSY;                  /* the job frees itself */
+    }
+    r = j->result;
+    if (current_out) {
+        memcpy(current_out, j->current, len);
+    }
+    patch_job_free(j);
+    return r;
 }

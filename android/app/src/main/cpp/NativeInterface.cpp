@@ -251,6 +251,29 @@ Java_com_boxxy_NativeInterface_readGuestRam(JNIEnv *env, jclass clazz, jlong add
     return xemu_android_guest_ram_read((uint64_t)addr, dst, (uint64_t)len) ? JNI_TRUE : JNI_FALSE;
 }
 
+/* Game mods: patch guest memory at virtual address [va] (xemu_android_patch_guest).
+ * [current], if not null, gets the bytes that were there.  Blocks up to 2 s. */
+JNIEXPORT jint JNICALL
+Java_com_boxxy_NativeInterface_patchGuest(JNIEnv *env, jclass clazz, jlong va, jbyteArray expect,
+                                          jbyteArray bytes, jboolean checkOnly, jbyteArray current) {
+    jsize len = env->GetArrayLength(bytes);
+    if (len <= 0 || env->GetArrayLength(expect) != len ||
+        (current && env->GetArrayLength(current) < len)) {
+        return XEMU_PATCH_UNAVAILABLE;
+    }
+    jbyte *e = env->GetByteArrayElements(expect, nullptr);
+    jbyte *b = env->GetByteArrayElements(bytes, nullptr);
+    uint8_t cur[4096];
+    int r = xemu_android_patch_guest((uint64_t)va, (const uint8_t *)e, (const uint8_t *)b,
+                                     (uint32_t)len, checkOnly, len <= 4096 ? cur : nullptr);
+    env->ReleaseByteArrayElements(expect, e, JNI_ABORT);
+    env->ReleaseByteArrayElements(bytes, b, JNI_ABORT);
+    if (current && len <= 4096) {
+        env->SetByteArrayRegion(current, 0, len, (const jbyte *)cur);
+    }
+    return r;
+}
+
 /* Diagnostics (debuggable builds only): guest physical memory. */
 JNIEXPORT jbyteArray JNICALL
 Java_com_boxxy_NativeInterface_debugReadPhys(JNIEnv *env, jclass clazz, jlong addr, jint len) {

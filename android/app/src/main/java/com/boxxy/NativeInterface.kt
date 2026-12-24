@@ -171,6 +171,13 @@ object NativeInterface {
      *  first [len] bytes).  False outside RAM or before the machine exists. */
     external fun readGuestRam(addr: Long, out: java.nio.ByteBuffer, len: Int): Boolean
 
+    /** Game mods: if [expect] is at guest virtual address [va], write [bytes]
+     *  there (or with [checkOnly], only say so).  [current], if given, gets what
+     *  was there.  Returns a com.boxxy.mods.PatchResult code.  Blocks up to 2 s:
+     *  call off the main thread. */
+    external fun patchGuest(va: Long, expect: ByteArray, bytes: ByteArray, checkOnly: Boolean,
+                            current: ByteArray?): Int
+
     /** Diagnostics (debuggable builds only): copy of guest physical memory. */
     external fun debugReadPhys(addr: Long, len: Int): ByteArray?
 

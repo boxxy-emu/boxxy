@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -30,8 +29,6 @@ fun GameCard(
     game: GameEntry,
     onClick: () -> Unit,
     onLongClick: () -> Unit = {},
-    /** Non-null when a quick-resume point exists: the alternate way in. */
-    onResume: (() -> Unit)? = null,
     /** The selected card: a white border and a slight lift. */
     highlighted: Boolean = false,
 ) {
@@ -76,41 +73,21 @@ fun GameCard(
                         ),
                 )
             }
-            /* Quick resume, as a separate target: tapping the card itself
-             * still boots the game from the start. */
-            if (onResume != null) {
-                Surface(
-                    onClick = onResume,
-                    shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(6.dp),
-                ) {
-                    Text(
-                        "Resume",
-                        style = MaterialTheme.typography.labelMedium,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                    )
-                }
-            }
-            // Title bar at bottom — always shown; semi-transparent over art, solid when no art
-            Box(
+            /* The art alone: the name and what the buttons do are in the
+             * hint bar (LibraryHintBar).  Without art the card would be
+             * blank, so it names the game. */
+            if (game.coverUri == null) Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.BottomCenter)
-                    .background(
-                        if (game.coverUri != null) Color(0xCC000000) else MaterialTheme.colorScheme.surfaceVariant
-                    )
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                    .padding(12.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     text = game.displayName,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = Color.White,
-                    maxLines = 2,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
                     textAlign = TextAlign.Center,
                 )

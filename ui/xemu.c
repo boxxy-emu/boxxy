@@ -3526,23 +3526,32 @@ static void gl_render_frame(struct xemu_console *scon)
 #endif
 
 #if defined(__ANDROID__) || defined(ANDROID)
-    /* Apply internal resolution scale once, after NV2A is initialized.
-     * xemu_android_set_surface_scale() stores the pending value; we apply it
-     * here on the first eligible frame so nv2a_set_surface_scale_factor()
-     * finds g_nv2a already set. */
+    /* Apply the internal resolution scale after NV2A is initialized, and
+     * again whenever it changes (the in-game menu's Resolution).
+     * xemu_android_set_surface_scale() stores the wanted value; it is applied
+     * here, on a frame, so nv2a_set_surface_scale_factor() finds g_nv2a set.
+     * A change re-renders the surfaces at the new size, as desktop xemu's
+     * menu does. */
     static bool s_scale_applied = false;
-    if (!s_scale_applied && xemu_android_qemu_initialized()) {
+    static unsigned int s_applied_scale;
+    if (xemu_android_qemu_initialized() &&
+        (!s_scale_applied || xemu_android_get_surface_scale() != s_applied_scale)) {
+        unsigned int scale = xemu_android_get_surface_scale();
         /* nv2a_set_surface_scale_factor() calls bql_unlock() internally and
          * therefore requires the caller to hold BQL.  The render thread does
          * not normally hold BQL, so acquire it here for this one call. */
         bql_lock();
-        nv2a_set_surface_scale_factor(xemu_android_get_surface_scale());
+        nv2a_set_surface_scale_factor(scale);
         /* After the machine's first reset, so only guest restarts count. */
-        if (g_android_eject_on_reset) {
+        if (!s_scale_applied && g_android_eject_on_reset) {
             qemu_register_reset_nosnapshotload(eject_on_reset, NULL);
         }
         bql_unlock();
+        if (s_scale_applied) {
+            ALOGI("surface scale changed: %ux -> %ux", s_applied_scale, scale);
+        }
         s_scale_applied = true;
+        s_applied_scale = scale;
     }
 #endif
 

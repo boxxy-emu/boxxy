@@ -5651,3 +5651,41 @@ load.
 Fix: run it from a QEMU_CLOCK_REALTIME main-loop timer, which runs only from
 main_loop_wait(), never nested in another block operation.  Rule for the
 port: never do synchronous block I/O from a bottom half.
+
+## CZ. JADE EMPIRE: THE BRIGHT LAST COLUMN IS IN THE GAME'S OWN VIDEO FRAMES (2026-12-23)
+
+Not a performance result; recorded so the ruled-out causes are not re-tried.
+
+User report: a white/coloured bar on the right during Jade Empire's idle
+video (after waiting on the main menu).  On the Thor, 4:3 Auto (the game
+picture is screen x 240-1680 of 1920):
+
+- It is the game picture's **last Xbox column** (screen x 1677-1679, a
+  linear-filter ramp to x 1680), for the **full height**, one value per frame
+  (seen 46, 9a, ef, fc grey), changing as the video plays.  Never on the
+  menu; not in KOTOR or JSRF.  **Same at 1x and 3x.**
+- Ruled out first: the CX viewport offset (`debug.xemu.vp_offset` 0 vs 1,
+  identical); the final blit (clamp-to-edge, left edge clean); PVIDEO
+  sampling (clamping the overlay's `in_st` changed nothing, and the overlay
+  turned out to be off).
+
+**What the game does** (temporary per-draw log in vk/draw.c and display.c,
+`debug.xemu.edge_log=N`, removed afterwards).  During the video, PVIDEO is
+off and each frame is **one draw**: a screen-space quad (CSV0_D 80840000),
+positions exactly 0..640 x 0..480, texcoords 0..720 x 0..486, texture
+0x039b3000 / 0x03a62000 alternating, 720x486, LC_IMAGE_CR8YB8CB8YA8 (0x24),
+pitch 1472 (16 px of row padding), address 00010303 (clamp), linear
+filter.  Boxxy creates the texture 720 wide and normalises by it, so the
+padding is never sampled; screen column 639 is ~94% texel 719.
+
+**The cause is the data.**  The two texture buffers read from guest memory
+(debug PEEK, two moments, rows 10/243/470): pixels 0-717 are `10 80 10 80`
+(video black), and the last pair is `10 80 96 80` -- **pixel 719 has luma
+0x96 in every row**, letterbox rows included, which converts to ~9c grey
+(the screenshot measured 9a).  The game's decoder writes a stray value into
+the last pixel of each row; a real Xbox would show it too, and a TV's
+overscan would hide it.  Boxxy shows the full frame edge to edge.
+
+Not fixed (by choice, for now).  Options if it is wanted: crop a pixel or
+two at the picture's edges, as a TV's overscan does (a display option, or
+per game), rather than changing how textures are sampled.
