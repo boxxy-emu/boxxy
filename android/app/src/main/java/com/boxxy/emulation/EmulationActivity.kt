@@ -1889,6 +1889,27 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
 
     private val isDashboard get() = gameId == "dashboard"
 
+    /**
+     * This game's names, to find it on the published widescreen list: the
+     * file name without its No-Intro tags ("Halo 2 (USA, Europe)" -> "Halo
+     * 2"), and the disc's own title, which is sometimes the full name.
+     */
+    private val gameNames: List<String> by lazy {
+        val iso = intent.getStringExtra("iso").orEmpty()
+        if (iso.isEmpty()) return@lazy emptyList()
+        val uri = android.net.Uri.parse(iso)
+        val file = try {
+            contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+                                  null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        } catch (e: Exception) { null } ?: uri.lastPathSegment?.substringAfterLast('/')
+        /* "Halo 2 (USA).xiso.iso": both extensions go. */
+        val base = file?.replace(Regex("(\\.(x?iso|xbe))+$", RegexOption.IGNORE_CASE), "")
+        listOfNotNull(base, com.boxxy.library.XisoReader.readInfo(this, uri)?.title)
+            .filter { it.isNotBlank() }.distinct()
+    }
+
     /** This game's widescreen mod is wanted (Widescreen.modOn at launch;
      *  the in-game switch changes it live, and the mod runner follows). */
     @Volatile private var modWideNow: Boolean? = null
@@ -2884,7 +2905,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
     private fun toggleWidescreen(): String {
         val next = !isWide()
         val support = if (isDashboard) Widescreen.Support.NATIVE
-                      else Widescreen.support(this, gameSettingsKey)
+                      else Widescreen.support(this, gameSettingsKey, gameNames)
         if (support == Widescreen.Support.NONE) {
             NativeInterface.setWidescreenLive(next)
             /* Off is the default for a game not known to support it. */
@@ -2960,15 +2981,16 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         NativeInterface.setAsyncShaders(gameBool("async_shaders", true))
         NativeInterface.setX87Rounding(gameBool("x87_rounding", false))
         /* Into the EEPROM before the machine reads it (qemu_init). */
-        NativeInterface.setWidescreen(Widescreen.consoleFlag(this, gameSettingsKey, isDashboard))
+        NativeInterface.setWidescreen(Widescreen.consoleFlag(this, gameSettingsKey, gameNames, isDashboard))
         Log.i("xemu-android", "game settings $gameSettingsKey: " +
               GameSettings.SPECS.joinToString { sp ->
                   sp.prefKey + "=" + (GameSettings.override(this, gameSettingsKey, sp.prefKey)
                                       ?: GameSettings.titleDefault(gameSettingsKey, sp.prefKey)
                                           ?.let { "$it(built-in)" }
                                       ?: "global") } +
-              "; widescreen ${Widescreen.support(this, gameSettingsKey)}, " +
-              "flag ${Widescreen.consoleFlag(this, gameSettingsKey, isDashboard)}, mod $modWide")
+              "; widescreen ${Widescreen.support(this, gameSettingsKey, gameNames)} " +
+              "(names $gameNames), " +
+              "flag ${Widescreen.consoleFlag(this, gameSettingsKey, gameNames, isDashboard)}, mod $modWide")
     }
 
     /** Read overlay settings from main_prefs and apply position + visibility. */

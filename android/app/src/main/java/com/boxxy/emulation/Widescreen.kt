@@ -27,9 +27,11 @@ object Widescreen {
 
     enum class Support { NATIVE, MOD, NONE }
 
-    fun support(context: Context, gameKey: String): Support = when {
-        Compatibility.nativeWidescreen(gameKey) -> Support.NATIVE
+    /** [names]: the game's file name and disc title, to find it on the
+     *  published list (Compatibility.nativeWidescreen). */
+    fun support(context: Context, gameKey: String, names: List<String> = emptyList()): Support = when {
         Mods.forGame(context, gameKey).any { it.wide } -> Support.MOD
+        Compatibility.nativeWidescreen(context, gameKey, names) -> Support.NATIVE
         else -> Support.NONE
     }
 
@@ -40,17 +42,19 @@ object Widescreen {
         GameSettings.override(context, gameKey, KEY)?.toBooleanStrictOrNull()
 
     /** Whether this game is shown at 16:9 (by either means). */
-    fun on(context: Context, gameKey: String, dashboard: Boolean = false): Boolean {
+    fun on(context: Context, gameKey: String, names: List<String>, dashboard: Boolean = false): Boolean {
         if (dashboard) return global(context)
         override(context, gameKey)?.let { return it }
-        return global(context) && support(context, gameKey) != Support.NONE
+        return global(context) && support(context, gameKey, names) != Support.NONE
     }
 
     /** The console's widescreen flag for this launch. */
-    fun consoleFlag(context: Context, gameKey: String, dashboard: Boolean = false): Boolean =
-        on(context, gameKey, dashboard) && (dashboard || support(context, gameKey) != Support.MOD)
+    fun consoleFlag(context: Context, gameKey: String, names: List<String>,
+                    dashboard: Boolean = false): Boolean =
+        on(context, gameKey, names, dashboard) &&
+            (dashboard || support(context, gameKey, names) != Support.MOD)
 
     /** Whether this game's widescreen mods are wanted. */
     fun modOn(context: Context, gameKey: String): Boolean =
-        support(context, gameKey) == Support.MOD && on(context, gameKey)
+        support(context, gameKey) == Support.MOD && on(context, gameKey, emptyList())
 }

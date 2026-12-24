@@ -1,0 +1,210 @@
+# Original Xbox games that draw a true 16:9 picture when the console is set
+# to widescreen (the 16:9 column of the "Games with Alternate Display Modes"
+# table: Wikipedia's list, deleted 2018, kept at consolemods.org).
+# Matched by name against the game's file name and disc title
+# (emulation/Compatibility.kt); one name per line, as the table writes it.
+# Spot-checked on the Thor 2026-12-22: Halo 2 yes; Halo, Jade Empire,
+# JSRF, KOTOR no -- all as listed.
+007 Everything or Nothing
+007 Nightfire
+187 Ride or Die
+25 to Life
+50 Cent: Bulletproof
+Advent Rising
+Aggressive Inline
+Alter Echo
+Amped 2
+Amped: Freestyle Snowboarding
+Armed and Dangerous
+Atari Anthology
+ATV Quad Power Racing 2
+Azurik: Rise of Perathia
+Bankshot Billiards (part of XBLA)
+Batman Begins
+Black
+Broken Sword: The Sleeping Dragon
+Brothers in Arms: Road to Hill 30
+Brothers in Arms: Earned in Blood
+Burnout
+Burnout 2: Point of Impact
+Burnout 3: Takedown
+Buffy the Vampire Slayer: Chaos Bleeds
+Call of Duty: Finest Hour
+Call of Duty 2: Big Red One
+Call of Duty 3
+Catwoman
+Close Combat: First to Fight
+Cold Fear [2]
+Colin McRae Rally 04
+Colin McRae Rally 2005
+Combat Elite: WWII Paratroopers
+Combat: Task Force 121
+Commandos 2
+Conflict: Global Terror
+Conflict: Vietnam
+Crash Nitro Kart
+Crash Twinsanity
+Dance Dance Revolution Ultramix
+Dance Dance Revolution Ultramix 2
+Dance Dance Revolution Ultramix 3 [4]
+Dead or Alive 3 [5]
+Dead or Alive Xtreme Beach Volleyball
+Dead or Alive Ultimate [5] [6]
+Dead to Rights
+Destroy All Humans!
+Destroy All Humans! 2
+Disney/Pixar Ratatouille
+Doom 3
+Doom 3: Resurrection of Evil
+Double-S.T.E.A.L. - The Second Clash
+Dragon’s Lair 3D: Return to the Lair
+Driv3r
+Driver: Parallel Lines
+Evil Dead: Regeneration
+Enclave
+ESPN NBA Basketball 2k4
+ESPN NBA 2K5
+ESPN NFL Football
+ESPN NFL PrimeTime 2002[7]
+ESPN NFL 2K5
+Evil Dead: Regeneration
+Family Guy Video Game!
+Far Cry Instincts
+FIFA World Cup 2006
+FIFA 2006
+FIFA 2007
+FIFA Street
+FIFA Street 2
+FlatOut 2
+Freedom Fighters
+Forza Motorsport
+Future Tactics: The Uprising
+Godzilla: Destroy All Monsters Melee
+Grabbed by the Ghoulies [8]
+Grand Theft Auto III [9]
+Grand Theft Auto: Vice City [9]
+Grand Theft Auto: San Andreas [9]
+GUN
+Half-Life 2
+Halo 2
+Hitman 2: Silent Assassin
+Hitman: Blood Money
+Ice Age 2: The Meltdown
+I-Ninja
+Indigo Prophecy/Fahrenheit
+Justice League Heroes
+Kingdom Under Fire: Heroes
+Kill Switch [9]
+Leisure Suit Larry: Magna Cum Laude
+Legacy of Kain: Defiance
+Lego Star Wars II: The Original Trilogy
+Major League Baseball 2K5
+Marvel: Ultimate Alliance
+Malice
+Max Payne 2 [9]
+MechAssault 2: Lone Wolf [9]
+Men of Valor
+Mercenaries: Playground of Destruction
+Midnight Club II
+Midnight Club 3: DUB Edition
+Mortal Kombat: Armageddon
+Mortal Kombat: Deception
+MVP Baseball 2004
+MVP Baseball 2005
+MVP NCAA Baseball 2006
+MX Unleashed
+MX vs. ATV Unleashed
+NASCAR Thunder 2002
+NASCAR 2005: Chase for the Cup
+NBA 2K3
+NBA 2K6
+NBA 2K7
+NBA Ballers
+NBA Live 2006
+NBA Live 07
+Need for Speed: Underground 2 [11]
+Ninja Gaiden
+Ninja Gaiden Black
+OutRun2 [12]
+OutRun 2006: Coast 2 Coast
+Panzer Dragoon Orta
+Powerdrome
+Prince of Persia: Warrior Within
+Prince of Persia: The Two Thrones
+Project Gotham Racing 2
+Rallisport Challenge
+Rallisport Challenge 2
+Red Dead Revolver
+Return to Castle Wolfenstein: Tides or War
+Ricochet Lost Worlds (part of XBLA)
+Roadkill
+Robotech: Invasion
+Rocky
+Run Like Hell
+Scarface
+Scooby-Doo! Night of 100 Frights
+Scrapland
+Sega GT 2002 [13]
+Sega GT Online [14]
+Shikigami no Shiro
+Showdown: Legends of Wrestling
+Sid Meier’s Pirates!
+Sims 2, The
+Sims, The: Bustin’ Out
+Sniper Elite
+Soul Calibur II [15]
+Sphinx and the Cursed Mummy [2]
+Speed Kings
+The Spongebob Squarepants Movie
+Spy Vs. Spy
+Spyro: A Hero’s Tail
+SSX on Tour
+Star Wars: Battlefront [9]
+Star Wars: Battlefront II
+Star Wars Jedi Knight: Jedi Academy
+Star Wars: Republic Commando [7]
+Star Wars: The Clone Wars
+State of Emergency
+Steel Battalion: Line of Contact
+Steel Battalion
+Stolen
+Street Hoops
+Super Monkey Ball Deluxe [2]
+Syberia
+Tecmo Arcade Classics
+Test Drive
+Terminator 3: Rise of the Machines
+The Chronicles of Riddick: Escape from Butcher Bay
+The Incredible Hulk: Ultimate Destruction
+The Punisher
+The Simpsons: Hit and Run
+The Suffering: Ties That Bind
+The Urbz: Sims In The City
+The Warriors
+TimeSplitters: Future Perfect
+TMNT: Mutant Melee [16]
+ToeJam & Earl III: Mission to Earth
+Tony Hawk’s Pro Skater 4
+Tony Hawk’s Underground
+Tony Hawk’s Underground 2
+Tony Hawk’s American Wasteland
+Tony Hawk’s Project 8
+Tom Clancy’s Splinter Cell: Chaos Theory
+Tom Clancy’s Splinter Cell: Double Agent
+Tomb Raider: Legend
+Top Spin
+Total Overdose
+True Crime: New York City
+True Crime: Streets of LA
+Ty the Tasmanian Tiger
+Ty the Tasmanian Tiger 2: Bush Rescue
+Ty the Tasmanian Tiger 3: Night of the Quinkan
+V-Rally 3
+Virtual Pool
+Wallace & Gromit in Project Zoo
+Wallace & Gromit: The Curse of the Were-Rabbit
+Winning Eleven 9
+World War II Combat: Iwo Jima
+WWE Raw 2
+X-Men Legends
+X-Men Legends 2: Rise of Apocalypse

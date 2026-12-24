@@ -84,15 +84,18 @@ object XisoReader {
      * [read] without decoding the title image.  Null if [uri] is not an Xbox
      * disc image.
      */
-    fun readTitleId(context: Context, uri: Uri): Int? {
+    fun readTitleId(context: Context, uri: Uri): Int? = readInfo(context, uri)?.titleId
+
+    /** Title and title ID without the title image (see [readTitleId]). */
+    fun readInfo(context: Context, uri: Uri): DiscInfo? {
         return try {
             context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
                 FileInputStream(pfd.fileDescriptor).use { stream ->
-                    parse(stream.channel, withImage = false)?.titleId
+                    parse(stream.channel, withImage = false)
                 }
             }
         } catch (e: Exception) {
-            Log.w(TAG, "title ID read failed for $uri: $e")
+            Log.w(TAG, "disc read failed for $uri: $e")
             null
         }
     }
