@@ -5689,3 +5689,56 @@ overscan would hide it.  Boxxy shows the full frame edge to edge.
 Not fixed (by choice, for now).  Options if it is wanted: crop a pixel or
 two at the picture's edges, as a TV's overscan does (a display option, or
 per game), rather than changing how textures are sampled.
+
+## DA. HALO, THE LIBRARY: "BLUE" SURFACES ARE HOLES, CULLED BY THE WIDESCREEN MOD (2026-12-25)
+
+Not a performance result; recorded so the ruled-out causes are not re-tried.
+
+User report: large surfaces in The Library render flat, saturated blue
+(user save slot 8; a column edge and wall panels on the left of the view).
+Measured in slot 8, a 40x200 px patch inside the blue strip of the 1920x1080
+capture, against the plain wall beside it:
+
+| condition | strip RGB | wall RGB |
+|---|---|---|
+| baseline (Vulkan, 3x, widescreen mod on) | 18, 20, 92 | 22, 22, 34 |
+| each of tex_dirty_fast, tex_reset, shader_dirty, vsh_carry, pipe_key_serial, ubo_cmp = 0 (live, one process) | 18, 20, 92 | 22, 22, 34 |
+| Resolution 1x | 18, 19, 91 | 22, 22, 35 |
+| OpenGL renderer | 17, 19, 90 | 22, 22, 35 |
+| draws 0-349 of the frame's ~688 skipped | 17, 19, 129 | -- |
+| **widescreen mod off (4:3)** | **textured wall, no blue** | -- |
+
+**The blue is the frame's clear colour** (first clear of the frame:
+0.063 0.075 0.529 = 16, 19, 135), dimmed by later translucent passes to 92.
+Skipping the frame's opaque first half left exactly that colour, and a
+binary search over the frame's draws (temporary debug.xemu.skip_draw)
+found no draw whose skip touched the strip: **nothing is drawn there**.
+No draws were dropped by the async shader compiler (skipped-draws counter
+unchanged).  So Halo itself does not issue those walls.
+
+**Cause: the Halo widescreen mod widens the projection (horizontal half
+angle 35 -> 43 degrees) but Halo's visibility culling still uses the 4:3
+frustum**, so walls in the added side area are culled and the clear colour
+shows through.  With the mod off, the same column draws textured.
+Hence the same on both renderers and at any scale, and only near the
+sides.  (The blue curved light at the far left edge is real: it shows at
+4:3 too.)
+
+Ruled out on the way: Boxxy's caches (above); upscaling; Vulkan-only.
+Reverting the shared upstream picks of 2026-10-28 (6b9eaef0e9, fe5c32f045,
+85f91505f2) is not a fair test (Vulkan fails device selection, OpenGL
+segfaults) -- and not needed.
+
+**Fixed (mod now 6 patches).** The culling is per portal: the loop at
+0x535fb takes each visible portal (entries of 0x1a0 bytes at 0x2fee0c,
+count at 0x30be0c), projects it to a screen rectangle in 0x5bfd0, then
+builds a narrower frustum through it with the builder at 0x5360e.  0x5bfd0
+has its own aspect sum (width / height) that the mod did not touch, so
+every portal's rectangle came out squeezed towards the centre, and rooms
+seen through portals near the sides were culled.  Three patches give it
+the same 0.75 width factor as the builder: the site 0x5c02e jumps to a
+cave at 0x5b831 (fildl width; fmuls 0.75 from 0x5bfca), which continues in
+a cave at 0x5c0b7 (store it back) and returns to the original fidivl at
+0x5c036.  Slot 8 with the fix: the strip measures (18, 18, 30) against the
+wall's (22, 22, 34), was (18, 20, 92); the screenshot shows the textured
+column, framing unchanged.

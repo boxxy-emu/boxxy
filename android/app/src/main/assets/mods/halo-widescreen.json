@@ -6,7 +6,7 @@
   "description": "Renders a true 16:9 view. The HUD is still drawn for 4:3.",
   "author": "Boxxy",
   "aspect": "16:9",
-  "notes": "For the USA Rev 2 disc (default.xbe). The frustum builder at 0x5c5e0 takes the viewport width; this multiplies it by 3/4 (jmp at 0x5c613 into two padding caves), which widens the horizontal view by 4/3 and leaves the vertical one.",
+  "notes": "For the USA Rev 2 disc (default.xbe). The frustum builder at 0x5c5e0 takes the viewport width; this multiplies it by 3/4 (jmp at 0x5c613 into two padding caves), which widens the horizontal view by 4/3 and leaves the vertical one. Portal culling also projects each visible portal's bounds onto the screen at 0x5bfd0 with its own width/height aspect, then builds that portal's frustum with the builder: the same 3/4 goes there too (jmp at 0x5c02e into caves at 0x5b831 and 0x5c0b7), or walls near the sides are culled and the clear colour shows through (FINDINGS DA).",
   "patches": [
     {
       "address": "0x5c2f1",
@@ -22,6 +22,21 @@
       "address": "0x5c613",
       "original": "db 44 24 2c d9 5c 24 2c",
       "patched": "e9 d9 fc ff ff 90 90 90"
+    },
+    {
+      "address": "0x5b831",
+      "original": "90 90 90 90 90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "db 44 24 08 d8 0d ca bf 05 00 e9 77 08 00 00"
+    },
+    {
+      "address": "0x5c0b7",
+      "original": "90 90 90 90 90 90 90 90 90",
+      "patched": "89 44 24 08 e9 76 ff ff ff"
+    },
+    {
+      "address": "0x5c02e",
+      "original": "db 44 24 08 89 44 24 08",
+      "patched": "e9 fe f7 ff ff 90 90 90"
     }
   ]
 }
