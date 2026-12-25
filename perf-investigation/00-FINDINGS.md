@@ -5742,3 +5742,157 @@ a cave at 0x5c0b7 (store it back) and returns to the original fidivl at
 0x5c036.  Slot 8 with the fix: the strip measures (18, 18, 30) against the
 wall's (22, 22, 34), was (18, 20, 92); the screenshot shows the textured
 column, framing unchanged.
+
+## DB. HALO WIDESCREEN: HOW THE HUD IS DRAWN, AND WHERE A FIX WOULD GO (2026-12-25)
+
+The widescreen mod (DA) leaves the HUD laid out for 4:3, then the whole
+frame is shown at 16:9, so every HUD element is 4/3 too wide.  Measured on
+the Library, slot 8, against a 4:3 screenshot of 2026-12-14 (1920x1080
+captures): reticle 123x123 at 4:3, 164x123 with the mod; ammo block 255x76
+-> 341x76; health bar 259 -> 348 wide.  Same heights, 1.33x the widths, and
+the elements sit further out (the 640-wide layout now spans 1920 px, not the
+centre 1440).  Nothing is smaller.
+
+**How the HUD reaches the GPU** (temporary per-draw log in pgraph, one
+frame; reverted):
+- The HUD is the last 22 draws of the frame (#694-#715 of 716): one
+  triangle fan of 4 vertices per element, sent immediate-mode
+  (SET_VERTEX_DATA*, xemu's inline-buffer path), vertex program mode.
+- Positions are pre-transformed screen pixels in 640x480 space, z = 0,
+  w = 1, integers: reticle 287..353 x 207..273 (centred on 320); ammo and
+  grenades 47..258 at the top left; health and shields 463..597 at the top
+  right; motion tracker 47..176 x 316..445.  Left and right anchoring is
+  already applied by the game; no GPU constant scales the HUD.
+- #713/#714 are the motion-tracker blips drawn in -1..1 into the tracker's
+  64x64 render target (viewport 32/32); they must not be touched.
+- Lens-flare and light occlusion quads (#84-#97, #691-#693) are screen-space
+  too, but projected from 3D with the widened projection, so they are
+  already right.  A fix therefore cannot go in a generic screen-quad path.
+
+So the fix has to change the guest code that computes HUD quad positions:
+x' = 320 + (x - 320) * 0.75 for centred elements, x * 0.75 for left-anchored
+and 640 - (640 - x) * 0.75 for right-anchored ones (or, simplest, every
+element squeezed towards the centre, Chimera's "center 4:3" mode).  PC Halo's
+Chimera does it per element, inferring the anchor from the element's
+position, and also patches text, the motion sensor, menus and the scope
+(SnowyMouse/chimera src/chimera/fix/widescreen_fix.cpp).
+
+**Static map of the XBE (USA Rev 2, MD5 7f6cc290...; asm offsets + 0x11000
+= VA):**
+- D3D immediate-mode entry points (D3D section): Begin 0x1846c0 (Halo calls
+  it as 0x1736c0 in offset space), End 0x184700, SetVertexData2f 0x184540
+  (method 0x1880 + reg*8), SetVertexData4f 0x184580 (reg -1 = SET_VERTEX4F
+  0x1518), SetVertexData2s 0x1845e0, SetVertexDataColor 0x184670.  All begin
+  56 8b 35 90 23 19 00.  Halo writes no vertex methods to the push buffer
+  itself.
+- 2D position writers with live callers: 0x6c460 (multi-texture screen
+  effect, from 0xd6e13/23/2e), 0x6ded0 (from the interface code 0xda45b),
+  0x6e690 (motion-tracker blips, scale 1/16 and -1/32, from 0xda1c0),
+  0x73a80 and 0x6bf30 (2s positions), 0x63c00 / 0x63e80 (occlusion test and
+  lens-flare sprites: they project a 3D point first, via 0x637a0).
+- The wrapper block at 0x61f00-0x62800 and many small "SetVertexData*;
+  return 0" thunks (0x631c0, 0x64560, 0x6a110, ...) have no references in
+  code or data: dead.
+- The halo-re decompilation's kb.json is for 01.10.12.2276 (MD5 c7869590...),
+  another build; it names no HUD draw functions.
+
+**Ruled out by disabling (a user mod in files/mods returning at entry):**
+0x6ded0 (ret 8) and 0x73a80 (ret): the HUD drew unchanged.
+
+**Found by an in-guest probe** (a temporary user mod in files/mods: probe
+code in the zeroed tail of the XBE header page, VA 0x10cc8-0x11000, with
+target functions' first instruction replaced by a jmp to it; the ring read
+back with PEEK after translating VA -> physical through the page directory
+at physical 0xF000 -- PEEK reads physical memory, and VA 0x10000 is
+physical 0x1b20000 here, VA 0x227000 is 0x1c97000: not identity-mapped):
+
+1. The frame's last position writes, the same in every sample: 7 occlusion
+   quads (0x63c00), 3 lens flares (0x63e80), then 76 writes from one site,
+   0x79f4e (19 quads x 4: the reticle and 18 HUD elements), then the motion
+   tracker's composite and on-screen quads (0x6e1f8, 0x6e31b, 0x6e5e3).
+2. 0x79f4e is inside **0x79420, "draw one screen quad"** (stdcall, 2 args;
+   arg 2 = 4 vertices of {x, y, u, v, colour}, 0x14 bytes each), sent with
+   Begin(7), SetVertexData2f(0, x, y).  Nine callers.
+3. All 19 HUD quads reach it from **one call site, 0xe14dc**, in
+   **0xe1320, the HUD element quad builder** (stdcall, 8 args, ret 0x20):
+   arg 3 -> anchor (short x, short y); arg 4 -> texture rect; arg 5 ->
+   corner offsets {x0, x1, y0, y1} relative to the anchor; arg 6 -> scale
+   (float2); arg 7 = rotation angle; arg 8 = colour.  Per corner:
+   x = anchor.x + round(scale.x * (dx cos a - dy sin a)) (fmuls (%edx) at
+   0xe13ff, fistp, then movswl (anchor) / add at 0xe13e4), likewise y.
+4. Every element on slot 8, from the builder's arguments:
+     left-anchored, offsets 0..+w:  ammo/grenade panels (47,56) (48,56)
+       (130,37), digits (68,39) (77,39) (86,39) (146,39), icons (101,40)
+       (136,38); motion-tracker frame (48,444) with y offsets -128..0
+     right-anchored, offsets -w..0: health and shields (556,53) (585,36)
+       (592,37) (597,54)
+     the reticle: 287..353, centred on 320 (not in the 16-entry window)
+   All scale 1, angle 0.  So the anchor is the element's corner on its
+   anchored side, and the offsets' sign says which side.
+5. The builder is reached from many interface paths (0xe14f0 and 0xe1590,
+   called from 0xdb010-0xe2570: meters, numbers, crosshairs and more).
+
+**A fix in the builder, as patches:**
+- Shape: x offsets x 0.75 (at 0xe13ff, scale.x times 0.75, as the frustum
+  patch does).  Every element then has its 4:3 shape and stays attached to
+  its anchored side.  Safe for every caller.
+- Position: anchor.x -> 0.75 x (left, x < 213), 160 + 0.75 x (right,
+  x > 427), 80 + 0.75 x (centre), i.e. the 640-wide layout mapped into a
+  true 16:9 frame with the same margins.  Not safe for elements placed
+  from a projected 3D point (waypoints, teammate names, if they use the
+  builder): those are already in the widened space.  Either find those
+  callers and skip them, or do the anchor step in the HUD layout code
+  instead of the builder.
+- Leaving the anchors alone (shape only) is the simplest step: correct
+  shapes, elements at their current (wider) margins.
+- The motion-tracker blips (0x6e690, composited into a 64x64 target) and
+  the tracker's on-screen quad (#715, from 0x6e5e3, not the builder) need
+  the same treatment, or the blip disc stays stretched inside a corrected
+  frame.  Text (rasterizer_draw_string), menus, the scope overlay and the
+  pause screen are not yet looked at.
+
+Ruled out on the way: 0x6ded0 and 0x73a80 (disabled: HUD unchanged), the
+2D screen-effect pass 0x6c460, the dead wrapper block 0x61f00-0x62800.
+
+**Shape-only test (2026-12-25, slot 8, as a temporary user mod).** Site
+0xe13cf (`fmuls (%edx); fstps 0x10(%esp)` -> jmp), cave 0xe1672 (`fmuls
+(%edx); fmuls 0x1f0c60` [0.75 in .rdata]; jmp), cave 0xe1822 (`fstps
+0x10(%esp)`; jmp 0xe13d5); both caves are padding after a ret.  Applied
+cleanly, no crash.
+- Single elements are right: the reticle 164x123 -> 124x123 (4:3 gave
+  123x123), still centred; the motion-tracker frame is round.
+- Composite elements come apart, because each part shrinks towards its own
+  anchor while the anchors stay where they were: a gap opens between the
+  ammo and grenade panels, the bullet icon and digits overhang the shrunken
+  ammo panel, and the health bar's left cap and the health pips are left
+  behind as the bar shrinks to the right.
+So shape-only is not shippable.  The anchors have to move with the parts:
+x' = 0.75 x (anchors in the left third), 160 + 0.75 x (right third), 80 +
+0.75 x (middle), a uniform 0.75 horizontal scale about each element's edge,
+which keeps composites together (the top-left anchors are 47-146, the
+top-right 556-597, the reticle's centred).  The anchor is read at 0xe13e4
+(`movswl (%edx),%edx; addl 0x2c(%esp),%edx`), per corner.  Open risk:
+markers the builder places from a projected 3D point would move wrongly.
+
+**Shape + anchor test (2026-12-25, slot 8, temporary user mod, 7
+patches).**  Anchor remap at 0xe13e4 (`movswl (%edx),%edx; addl
+0x2c(%esp),%edx` -> jmp), branch-free over three caves:
+  0xe2631: movswl (%edx),%edx; lea (%edx,%edx,2),%edx   [3x]
+           imul $103,%edx,%ebx; sar $16,%ebx             [k = third, 0..2]
+           jmp short 0xe2641
+  0xe2641: lea (%ebx,%ebx,4),%ebx; shl $6,%ebx; add %ebx,%edx  [+320k]
+           jmp 0xe04a3
+  0xe04a3: sar $2,%edx; add 0x2c(%esp),%edx; jmp 0xe13eb
+i.e. x' = (3x + 320k) / 4: 0.75x, 80 + 0.75x or 160 + 0.75x by third
+(47 -> 35, 320 -> 320, 597 -> 607).  ebx is free there (reloaded each
+iteration, restored at exit).  The caves sit between one-instruction ret
+stubs (0xe2630, 0xe2640) and after a ret (0xe04a2).  Bytes in
+scratchpad hud/hud-shape-anchor-patches.json until they go in the mod.
+- Result: the reticle stays 124x123 and centred; the top-left group keeps
+  together, 254 px wide (4:3: 255), the same internal spacing as the 4:3
+  HUD; the health bar keeps its end cap; the motion tracker's ring, sweep
+  and centre disc are round and aligned; "15m" moves with it.
+- Not yet checked: blips on the motion tracker (that quad is drawn from
+  0x6e5e3, not the builder, so it is probably still stretched and offset);
+  waypoints and other markers placed from 3D points; other HUD layouts
+  (vehicles, the sniper scope), text, menus and the pause screen.

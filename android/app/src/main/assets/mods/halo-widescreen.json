@@ -3,10 +3,10 @@
   "title": "4d530004",
   "game": "Halo: Combat Evolved",
   "name": "Widescreen (16:9)",
-  "description": "Renders a true 16:9 view. The HUD is still drawn for 4:3.",
+  "description": "Renders a true 16:9 view, HUD included.",
   "author": "Boxxy",
   "aspect": "16:9",
-  "notes": "For the USA Rev 2 disc (default.xbe). The frustum builder at 0x5c5e0 takes the viewport width; this multiplies it by 3/4 (jmp at 0x5c613 into two padding caves), which widens the horizontal view by 4/3 and leaves the vertical one. Portal culling also projects each visible portal's bounds onto the screen at 0x5bfd0 with its own width/height aspect, then builds that portal's frustum with the builder: the same 3/4 goes there too (jmp at 0x5c02e into caves at 0x5b831 and 0x5c0b7), or walls near the sides are culled and the clear colour shows through (FINDINGS DA).",
+  "notes": "For the USA Rev 2 disc (default.xbe). The frustum builder at 0x5c5e0 takes the viewport width; this multiplies it by 3/4 (jmp at 0x5c613 into two padding caves), which widens the horizontal view by 4/3 and leaves the vertical one. Portal culling also projects each visible portal's bounds onto the screen at 0x5bfd0 with its own width/height aspect, then builds that portal's frustum with the builder: the same 3/4 goes there too (jmp at 0x5c02e into caves at 0x5b831 and 0x5c0b7), or walls near the sides are culled and the clear colour shows through (FINDINGS DA). HUD (FINDINGS DB): every HUD element is built by 0xe1320 from an anchor point plus corner offsets. Its x offsets are multiplied by 3/4 (jmp at 0xe13cf into caves at 0xe1672 and 0xe1822), so each element keeps its shape, and its anchor x becomes (3x + 320k)/4 with k the screen third it is in (jmp at 0xe13e4 into caves at 0xe2631, 0xe2641 and 0xe04a3), so elements keep their places relative to their edge. Motion-tracker blips are drawn elsewhere and are not adjusted.",
   "patches": [
     {
       "address": "0x5c2f1",
@@ -37,6 +37,41 @@
       "address": "0x5c02e",
       "original": "db 44 24 08 89 44 24 08",
       "patched": "e9 fe f7 ff ff 90 90 90"
+    },
+    {
+      "address": "0xe13cf",
+      "original": "d8 0a d9 5c 24 10",
+      "patched": "e9 9e 02 00 00 90"
+    },
+    {
+      "address": "0xe1672",
+      "original": "90 90 90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "d8 0a d8 0d 60 0c 1f 00 e9 a3 01 00 00"
+    },
+    {
+      "address": "0xe1822",
+      "original": "90 90 90 90 90 90 90 90 90",
+      "patched": "d9 5c 24 10 e9 aa fb ff ff"
+    },
+    {
+      "address": "0xe13e4",
+      "original": "0f bf 12 03 54 24 2c",
+      "patched": "e9 48 12 00 00 90 90"
+    },
+    {
+      "address": "0xe2631",
+      "original": "90 90 90 90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "0f bf 12 8d 14 52 6b da 67 c1 fb 10 eb 02"
+    },
+    {
+      "address": "0xe2641",
+      "original": "90 90 90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "8d 1c 9b c1 e3 06 01 da e9 55 de ff ff"
+    },
+    {
+      "address": "0xe04a3",
+      "original": "90 90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "c1 fa 02 03 54 24 2c e9 3c 0f 00 00"
     }
   ]
 }
