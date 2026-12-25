@@ -104,6 +104,11 @@ class HaloCompanion(private val context: Context) : GameCompanion {
         val live = HaloLive()
         var section: HaloSection? = null
         var lastPos: FloatArray? = null
+        var lastMarkerCounts: Map<HaloMarkerKind, Int>? = null
+        /* The trail: positions every TRAIL_STEP of movement, at most
+         * TRAIL_LENGTH of path, cleared on a new section or a jump. */
+        val trail = ArrayDeque<FloatArray>()
+        var trailKey: String? = null
         var key: String? = null
         try { while (running) {
             try {
@@ -156,9 +161,30 @@ class HaloCompanion(private val context: Context) : GameCompanion {
                                   pos?.joinToString { "%.1f".format(it) } + ": " +
                                   "${model.scene!!.lines.size / 2} edges, ${model.scene!!.depth.size / 3} faces")
                         }
+                        if (trailKey != key) { trail.clear(); trailKey = key; model.trail = null }
+                        if (pos != null) {
+                            val last = trail.lastOrNull()
+                            if (last != null && dist(last, pos) > TRAIL_JUMP) trail.clear()
+                            if (trail.isEmpty() || dist(trail.last(), pos) >= TRAIL_STEP) {
+                                trail.addLast(pos.copyOf())
+                                var length = 0f
+                                for (k in trail.size - 1 downTo 1) length += dist(trail[k], trail[k - 1])
+                                while (trail.size > 2 && length > TRAIL_LENGTH) {
+                                    length -= dist(trail[0], trail[1]); trail.removeFirst()
+                                }
+                                model.trail = trailPoints(trail, pos)
+                            }
+                        }
                         val moved = pos != null && (lastPos == null || dist(lastPos, pos) > 0.01f)
                         model.pos = pos; model.fwd = snap.fwd
-                        if (rebuild || moved) { model.changed(); lastPos = pos?.copyOf() }
+                        val markersChanged = model.markers != snap.markers
+                        val counts = snap.markers.groupingBy { it.kind }.eachCount()
+                        if (counts != lastMarkerCounts) {
+                            Log.i(TAG, "markers: " + counts.entries.joinToString { "${it.value} ${it.key.name.lowercase()}" })
+                            lastMarkerCounts = counts
+                        }
+                        model.markers = snap.markers
+                        if (rebuild || moved || markersChanged) { model.changed(); lastPos = pos?.copyOf() }
                         post(levelName(snap.map), areaName(snap.map, sec.ref.name),
                              if (pos == null) "No player right now" else "")
                     }
@@ -313,6 +339,27 @@ class HaloCompanion(private val context: Context) : GameCompanion {
             "c10" to "343 Guilty Spark", "c20" to "The Library", "c40" to "Two Betrayals",
             "d20" to "Keyes", "d40" to "The Maw",
         )
+
+        /** Trail: a point every this much movement (world units, ~3 m each), */
+        const val TRAIL_STEP = 0.5f
+        /** this much path kept (about 75 m: the current room and the last), */
+        const val TRAIL_LENGTH = 25f
+        /** and a jump this big (a respawn, a cutscene) starts it afresh. */
+        const val TRAIL_JUMP = 10f
+
+        /** x, y, z, opacity per point, oldest first, ending at the player; the
+         *  opacity rises from 0 at the far end, slowly at first. */
+        fun trailPoints(trail: List<FloatArray>, now: FloatArray): FloatArray {
+            val n = trail.size + 1
+            val out = FloatArray(n * 4)
+            for (i in 0 until n) {
+                val p = if (i < trail.size) trail[i] else now
+                val t = i / (n - 1).toFloat()
+                out[i * 4] = p[0]; out[i * 4 + 1] = p[1]; out[i * 4 + 2] = p[2] + 0.05f
+                out[i * 4 + 3] = t * t
+            }
+            return out
+        }
 
         fun levelName(map: String?): String = map?.let { LEVELS[it] ?: it } ?: ""
 

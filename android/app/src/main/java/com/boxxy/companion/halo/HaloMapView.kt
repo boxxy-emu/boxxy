@@ -94,6 +94,8 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
         private val ibo = IntArray(4); private val count = IntArray(4)
         private var shownScene: HaloMapScene? = null
         private var markerVbo = 0
+        private var trailVbo = 0
+        private var uploadedTrail: FloatArray? = null
         private val proj = FloatArray(16); private val view = FloatArray(16); private val mvp = FloatArray(16)
         private val tmp = FloatArray(16); private val model4 = FloatArray(16)
         private var aspect = 1f
@@ -102,29 +104,36 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
 
         override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
             prog = program(
-                "#version 300 es\nuniform mat4 uMvp; layout(location=0) in vec3 aPos; out float vZ;\n" +
-                "void main() { vZ = aPos.z; gl_Position = uMvp * vec4(aPos, 1.0); }",
+                // aA: a per-point opacity (the trail's fade); 1 unless an array is bound.
+                "#version 300 es\nuniform mat4 uMvp; layout(location=0) in vec3 aPos;\n" +
+                "layout(location=1) in float aA; out float vZ; out float vA;\n" +
+                "void main() { vZ = aPos.z; vA = aA; gl_Position = uMvp * vec4(aPos, 1.0); }",
                 // The cutaway: nothing above uCut (a little over the player's head), so walls
                 // never stand between the camera and the floor; where a wall is sliced, a bright
                 // line (uEdge), which reads as a floor plan; levels well below, dimmer.
                 "#version 300 es\nprecision highp float; uniform vec4 uColor; uniform float uCut, uEdge;\n" +
-                "in float vZ; out vec4 o;\n" +
+                "in float vZ; in float vA; out vec4 o;\n" +
                 "void main() {\n" +
                 "  if (vZ > uCut) discard;\n" +
                 "  float a = uColor.a * mix(0.3, 1.0, smoothstep(uCut - $LOW_FADE, uCut - $LOW_FULL, vZ));\n" +
                 "  vec3 c = uColor.rgb;\n" +
                 "  if (uEdge > 0.0 && uCut - vZ < fwidth(vZ) * 1.6) { c = vec3(0.31, 0.85, 1.0); a = uEdge; }\n" +
-                "  o = vec4(c, a);\n" +
+                "  o = vec4(c, a * vA);\n" +
                 "}")
             uMvp = glGetUniformLocation(prog, "uMvp"); uColor = glGetUniformLocation(prog, "uColor")
             uCut = glGetUniformLocation(prog, "uCut"); uEdge = glGetUniformLocation(prog, "uEdge")
-            val ids = IntArray(6); glGenBuffers(6, ids, 0)
-            vbo = ids[0]; for (i in 0..3) ibo[i] = ids[1 + i]; markerVbo = ids[5]
+            val ids = IntArray(7); glGenBuffers(7, ids, 0)
+            vbo = ids[0]; for (i in 0..3) ibo[i] = ids[1 + i]; markerVbo = ids[5]; trailVbo = ids[6]
+            uploadedTrail = null
             // The player: an arrow (4 points, 2 triangles) and a ring, in units of the marker size.
             val m = ArrayList<Float>()
             fun p(x: Float, y: Float) { m += x; m += y; m += 0f }
             p(0.9f, 0f); p(-0.5f, 0.55f); p(-0.2f, 0f); p(0.9f, 0f); p(-0.2f, 0f); p(-0.5f, -0.55f)
             for (i in 0..40) { val a = i / 40f * 6.2832f; p(cos(a) * 1.1f, sin(a) * 1.1f) }
+            // Others (fans, from 47): a disc for units, a diamond for vehicles, a square for pickups.
+            p(0f, 0f); for (i in 0..16) { val a = i / 16f * 6.2832f; p(cos(a), sin(a)) }
+            p(0f, 0f); p(1.2f, 0f); p(0f, 1.2f); p(-1.2f, 0f); p(0f, -1.2f); p(1.2f, 0f)
+            p(0f, 0f); p(0.8f, 0.8f); p(-0.8f, 0.8f); p(-0.8f, -0.8f); p(0.8f, -0.8f); p(0.8f, 0.8f)
             glBindBuffer(GL_ARRAY_BUFFER, markerVbo)
             glBufferData(GL_ARRAY_BUFFER, m.size * 4, floats(m.toFloatArray()), GL_STATIC_DRAW)
             uploaded = null; shownScene = null
@@ -173,6 +182,7 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
             Matrix.multiplyMM(mvp, 0, proj, 0, view, 0)
 
             glUseProgram(prog)
+            glDisableVertexAttribArray(1); glVertexAttrib1f(1, 1f)
             glUniformMatrix4fv(uMvp, 1, false, mvp, 0)
             glUniform1f(uCut, if (hasTarget) target[2] + CUT_ABOVE else 1e9f); glUniform1f(uEdge, 0f)
             glBindBuffer(GL_ARRAY_BUFFER, vbo)
@@ -196,7 +206,71 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
             // 3. The edges: Halo's hologram cyan.
             glUniform4f(uColor, 0.31f, 0.85f, 1f, 0.85f); drawElems(3, GL_LINES)
 
-            // 4. The player, over everything.
+            // 4. The trail behind the player: on the floor, fading towards its
+            // far end; the cutaway applies (world heights), so it hides above
+            // the cut and dims far below like everything else.
+            val trail = model.trail
+            if (trail != null && trail.size >= 8) {
+                glDisable(GL_DEPTH_TEST)
+                glUniform1f(uEdge, 0f)
+                glUniformMatrix4fv(uMvp, 1, false, mvp, 0)
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0)
+                glBindBuffer(GL_ARRAY_BUFFER, trailVbo)
+                if (trail !== uploadedTrail) {
+                    glBufferData(GL_ARRAY_BUFFER, trail.size * 4, floats(trail), GL_DYNAMIC_DRAW)
+                    uploadedTrail = trail
+                }
+                glVertexAttribPointer(0, 3, GL_FLOAT, false, 16, 0)
+                glEnableVertexAttribArray(1)
+                glVertexAttribPointer(1, 1, GL_FLOAT, false, 16, 12)
+                glLineWidth(4f)
+                glUniform4f(uColor, 0.85f, 0.95f, 1f, 0.9f)
+                glDrawArrays(GL_LINE_STRIP, 0, trail.size / 4)
+                glLineWidth(1f)
+                glDisableVertexAttribArray(1); glVertexAttrib1f(1, 1f)
+            }
+
+            // 5. Units, vehicles and pickups: under the player's marker, on the
+            // player's storey and below (dimmer far below), none above the cut.
+            val others = model.markers
+            if (pos != null && others.isNotEmpty()) {
+                glDisable(GL_DEPTH_TEST)
+                glUniform1f(uCut, 1f); glUniform1f(uEdge, 0f)
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0)
+                glBindBuffer(GL_ARRAY_BUFFER, markerVbo)
+                glVertexAttribPointer(0, 3, GL_FLOAT, false, 0, 0)
+                val base = max(0.45f, dist / 40f)
+                for (m in others) {
+                    /* Up to a storey above: a unit is a point, not a wall in
+                     * the way, and some hover (the Monitor). */
+                    if (m.z > pos[2] + STOREY) continue
+                    val low = if (m.z < pos[2] - LOW_FULL) 0.4f else 1f
+                    val (first, count, scale) = when (m.kind) {
+                        HaloMarkerKind.VEHICLE -> Triple(65, 6, 0.55f)
+                        HaloMarkerKind.WEAPON, HaloMarkerKind.HEALTH -> Triple(71, 6, 0.3f)
+                        else -> Triple(47, 18, 0.45f)
+                    }
+                    /* Friend and foe in the motion tracker's own colours (yellow,
+                     * red); vehicles white, health packs light blue, so nothing
+                     * else is mistaken for either. */
+                    when (m.kind) {
+                        HaloMarkerKind.ENEMY -> glUniform4f(uColor, 1f, 0.27f, 0.22f, low)
+                        HaloMarkerKind.ALLY -> glUniform4f(uColor, 1f, 0.86f, 0.2f, low)
+                        HaloMarkerKind.NEUTRAL -> glUniform4f(uColor, 0.8f, 0.8f, 0.8f, low)
+                        HaloMarkerKind.VEHICLE -> glUniform4f(uColor, 1f, 1f, 1f, low)
+                        HaloMarkerKind.WEAPON -> glUniform4f(uColor, 0.75f, 0.82f, 0.95f, 0.75f * low)
+                        HaloMarkerKind.HEALTH -> glUniform4f(uColor, 0.45f, 0.75f, 1f, low)
+                    }
+                    Matrix.setIdentityM(model4, 0)
+                    Matrix.translateM(model4, 0, m.x, m.y, m.z + 0.05f)
+                    Matrix.scaleM(model4, 0, base * scale, base * scale, base * scale)
+                    Matrix.multiplyMM(tmp, 0, mvp, 0, model4, 0)
+                    glUniformMatrix4fv(uMvp, 1, false, tmp, 0)
+                    glDrawArrays(GL_TRIANGLE_FAN, first, count)
+                }
+            }
+
+            // 6. The player, over everything.
             if (pos != null) {
                 glDisable(GL_DEPTH_TEST)
                 /* The marker's own coordinates are flat at z = 0: a cut just
@@ -236,6 +310,9 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
         const val CUT_ABOVE = 0.9f
         /** Below the player by this much, geometry starts to dim, down to 30% at [LOW_FADE]. */
         const val LOW_FULL = 2.5f; const val LOW_FADE = 7f
+        /** Markers this far above the player still show (about 10 m: a
+         *  storey, and the Monitor hovering 3 units up). */
+        const val STOREY = 3.5f
     }
 
     private fun program(vs: String, fs: String): Int {
@@ -258,6 +335,10 @@ class HaloMapModel {
     @Volatile var scene: HaloMapScene? = null
     @Volatile var pos: FloatArray? = null
     @Volatile var fwd: FloatArray? = null
+    /** Units, vehicles and pickups near the player. */
+    @Volatile var markers: List<HaloMarker> = emptyList()
+    /** Where the player has walked: x, y, z, opacity per point, oldest first. */
+    @Volatile var trail: FloatArray? = null
     /* The opening view: tilted like an isometric map (45 degrees, so walls
      * read as walls) and turned a little off north, so they show depth on
      * both axes; far enough out to see the rooms around the player.  Drag

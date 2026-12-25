@@ -43,7 +43,13 @@ data class HaloSnapshot(
     val cluster: Int,
     val pos: FloatArray?,
     val fwd: FloatArray?,
+    /** Other things around the player worth showing (see [HaloLive.markers]). */
+    val markers: List<HaloMarker> = emptyList(),
 )
+
+enum class HaloMarkerKind { ENEMY, ALLY, NEUTRAL, VEHICLE, WEAPON, HEALTH }
+
+data class HaloMarker(val kind: HaloMarkerKind, val x: Float, val y: Float, val z: Float)
 
 class HaloLive {
     private var key: Pair<Long, Int>? = null
@@ -52,6 +58,8 @@ class HaloLive {
     var sections: List<HaloSectionRef> = emptyList(); private set
     private var obj = -1L
     private var objAt = 0L
+    /** The player's object handle, to leave out of [markers]. */
+    private var playerHandle = -1L
 
     /** The tag name of [tagId], from the tag index. */
     fun tagName(tagId: Long): String? {
@@ -92,7 +100,76 @@ class HaloLive {
         val handle = u32(datum, 0x34)
         if (handle == 0xFFFFFFFFL) return -1                 // no unit: dead, or a cutscene
         val entry = GuestRam.read(phys(u32(oh, 0x34)) + (handle and 0xFFFF) * 12, 12) ?: return -1
+        playerHandle = handle
         return phys(u32(entry, 8))
+    }
+
+    /**
+     * Live units, vehicles and pickups near the player, from the object table
+     * (found on the Thor, 2026-12-25).  Each 12-byte entry: salt u16 at 0,
+     * the object type in byte 3 (0 biped, 1 vehicle, 2 weapon, 3 equipment,
+     * ...), the object at 8.  In the object: its tag at 0, position at 0x0C,
+     * the parent object at 0x74 (a held weapon's holder; a passenger's
+     * vehicle), body health at 0x90 (dead units at or below 0; the Monitor
+     * 1.0), shields at 0x94, and a unit's team at 0x68 (see [unitKind]).
+     * [myParent]: the vehicle the player is in, if any, left out too.
+     */
+    private fun markers(me: FloatArray, myParent: Long): List<HaloMarker> {
+        val oh = GuestRam.read(OBJECT_HDR, 0x38) ?: return emptyList()
+        val max = u16(oh, 0x20).coerceAtMost(4096)
+        val table = GuestRam.read(phys(u32(oh, 0x34)), max * 12) ?: return emptyList()
+        val out = ArrayList<HaloMarker>()
+        /* A unit's weapon stays parented to its body after it dies, and can
+         * be picked up there: such a weapon counts as lying on the floor. */
+        val dead = HashSet<Long>()
+        val dropped = ArrayList<Pair<Long, HaloMarker>>()
+        for (i in 0 until max) {
+            val salt = u16(table, i * 12)
+            if (salt == 0) continue
+            val type = table.get(i * 12 + 3).toInt() and 0xFF
+            if (type > 3) continue
+            val handle = (salt.toLong() shl 16) or i.toLong()
+            if (handle == playerHandle || handle == myParent) continue
+            val o = GuestRam.read(phys(u32(table, i * 12 + 8)), 0x98) ?: continue
+            if (type == 0 && o.getFloat(0x90) <= 0f) { dead += handle; continue }
+            val parent = u32(o, PARENT)
+            val x = o.getFloat(0x0C); val y = o.getFloat(0x10); val z = o.getFloat(0x14)
+            val dx = x - me[0]; val dy = y - me[1]; val dz = z - me[2]
+            val d2 = dx * dx + dy * dy + dz * dz
+            val kind = when (type) {
+                0 -> unitKind(o.get(TEAM).toInt() and 0xFF)
+                1 -> HaloMarkerKind.VEHICLE
+                else -> if (tagName(u32(o, 0))?.contains("health pack") == true) HaloMarkerKind.HEALTH
+                        else HaloMarkerKind.WEAPON
+            }
+            val range = when (kind) {
+                HaloMarkerKind.VEHICLE -> VEHICLE_RANGE
+                HaloMarkerKind.WEAPON, HaloMarkerKind.HEALTH -> PICKUP_RANGE
+                else -> UNIT_RANGE
+            }
+            if (d2 > range * range) continue
+            when {
+                parent == 0xFFFFFFFFL -> out += HaloMarker(kind, x, y, z)
+                type >= 2 -> dropped += parent to HaloMarker(kind, x, y, z)   // held: by whom?
+                // else a unit riding in a vehicle: the vehicle shows instead
+            }
+        }
+        for ((holder, m) in dropped) if (holder in dead) out += m
+        return out
+    }
+
+    /**
+     * Friend or foe by the unit's team (Halo's own, which its motion tracker
+     * colours by): humans are always on the player's side, the Covenant and
+     * the Flood never.  The Sentinels change sides: they fight with the
+     * player in 343 Guilty Spark and The Library (c10, c20) and against them
+     * from Two Betrayals on -- the one allegiance Halo's scripts change.
+     */
+    private fun unitKind(team: Int): HaloMarkerKind = when (team) {
+        TEAM_PLAYER, TEAM_HUMAN -> HaloMarkerKind.ALLY
+        TEAM_COVENANT, TEAM_FLOOD -> HaloMarkerKind.ENEMY
+        TEAM_SENTINEL -> if (map in SENTINELS_FRIENDLY) HaloMarkerKind.ALLY else HaloMarkerKind.ENEMY
+        else -> HaloMarkerKind.NEUTRAL
     }
 
     private fun named(b: ByteBuffer, name: String): Boolean {
@@ -110,18 +187,33 @@ class HaloLive {
         val now = System.currentTimeMillis()
         if (obj < 0 || now - objAt > 2000) { obj = findObject(); objAt = now }
         if (obj < 0) return HaloSnapshot(map, section, -1, null, null)
-        val o = GuestRam.read(obj, 0x50) ?: return HaloSnapshot(map, section, -1, null, null)
+        /* Through the parent field (PARENT), for the vehicle the player rides in. */
+        val o = GuestRam.read(obj, PARENT + 4) ?: return HaloSnapshot(map, section, -1, null, null)
         val pos = floatArrayOf(o.getFloat(0x0C), o.getFloat(0x10), o.getFloat(0x14))
         val fwd = floatArrayOf(o.getFloat(0x24), o.getFloat(0x28), o.getFloat(0x2C))
         if (pos.any { it.isNaN() || it > 1e5f || it < -1e5f }) return HaloSnapshot(map, section, -1, null, null)
         val cluster = u16(o, 0x4C).let { if (it == 0xFFFF) -1 else it }
-        return HaloSnapshot(map, section, cluster, pos, fwd)
+        return HaloSnapshot(map, section, cluster, pos, fwd, markers(pos, u32(o, PARENT)))
     }
 
     companion object {
         const val TAG_INDEX = 0x3A6000L
         const val PLAYERS_HDR = 0x213C50L
         const val OBJECT_HDR = 0xB9370L
+        /** In an object: the parent object's handle (0xFFFFFFFF: none). */
+        private const val PARENT = 0x74
+        /** World units (about 3 m each): units this close show, about Halo's
+         *  own sense of "nearby"; vehicles from further, as landmarks;
+         *  pickups only close by, so a battlefield's dropped guns stay calm. */
+        const val UNIT_RANGE = 16f
+        const val VEHICLE_RANGE = 60f
+        const val PICKUP_RANGE = 10f
+        /** In a unit: its team (byte), found on the Thor in The Library:
+         *  Flood 4, Sentinels and the Monitor 5. */
+        private const val TEAM = 0x68
+        const val TEAM_PLAYER = 1; const val TEAM_HUMAN = 2; const val TEAM_COVENANT = 3
+        const val TEAM_FLOOD = 4; const val TEAM_SENTINEL = 5
+        private val SENTINELS_FRIENDLY = setOf("c10", "c20")
         private const val SIGNATURE = 0x64407440       // '@t@d'
     }
 }
