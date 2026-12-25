@@ -232,9 +232,11 @@ class HaloCompanion(private val context: Context) : GameCompanion {
         Column(Modifier.fillMaxSize()) {
             // Halo's HUD look: thin cyan frame, spaced capitals.
             Row(verticalAlignment = Alignment.Bottom, modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
+                /* The level only: the section's name ("1", "Interior A") is
+                 * Bungie's internal one and meant nothing to a player.  It is
+                 * still tracked, for "clear this area". */
                 Text(level.value.uppercase(), style = HUD.copy(fontSize = 17.sp, color = cyan),
                      modifier = Modifier.weight(1f))
-                Text(area.value.uppercase(), style = HUD.copy(fontSize = 12.sp, color = cyan.copy(alpha = 0.7f)))
             }
             Spacer(Modifier.height(6.dp))
             val shape = RoundedCornerShape(6.dp)

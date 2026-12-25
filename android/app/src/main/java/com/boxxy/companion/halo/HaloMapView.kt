@@ -199,7 +199,11 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
             // 4. The player, over everything.
             if (pos != null) {
                 glDisable(GL_DEPTH_TEST)
-                glUniform1f(uCut, 1e9f)
+                /* The marker's own coordinates are flat at z = 0: a cut just
+                 * above that neither cuts it nor dims it.  (A huge cut, as
+                 * before, put it "far below" and drew it at 30%.) */
+                glUniform1f(uCut, 1f)
+                glUniform1f(uEdge, 0f)
                 glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0)
                 val f = model.fwd
                 val heading = if (f != null && abs(f[0]) + abs(f[1]) > 0.01f)
@@ -213,8 +217,8 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
                 glUniformMatrix4fv(uMvp, 1, false, tmp, 0)
                 glBindBuffer(GL_ARRAY_BUFFER, markerVbo)
                 glVertexAttribPointer(0, 3, GL_FLOAT, false, 0, 0)
-                glUniform4f(uColor, 1f, 1f, 1f, 0.95f); glDrawArrays(GL_TRIANGLES, 0, 6)
-                glUniform4f(uColor, 1f, 1f, 1f, 0.6f); glDrawArrays(GL_LINE_STRIP, 6, 41)
+                glUniform4f(uColor, 1f, 1f, 1f, 1f); glDrawArrays(GL_TRIANGLES, 0, 6)
+                glUniform4f(uColor, 1f, 1f, 1f, 0.9f); glDrawArrays(GL_LINE_STRIP, 6, 41)
             }
             glDisable(GL_BLEND); glDepthMask(true)
             if (moving) requestRender()
@@ -254,9 +258,13 @@ class HaloMapModel {
     @Volatile var scene: HaloMapScene? = null
     @Volatile var pos: FloatArray? = null
     @Volatile var fwd: FloatArray? = null
-    @Volatile var yaw = -90f
-    @Volatile var pitch = 62f
-    @Volatile var distance = 28f
+    /* The opening view: tilted like an isometric map (45 degrees, so walls
+     * read as walls) and turned a little off north, so they show depth on
+     * both axes; far enough out to see the rooms around the player.  Drag
+     * and pinch change all three. */
+    @Volatile var yaw = -70f
+    @Volatile var pitch = 45f
+    @Volatile var distance = 45f
     @Volatile var onChange: (() -> Unit)? = null
     /** A finger held on the map (on the main thread). */
     var onLongPress: (() -> Unit)? = null
