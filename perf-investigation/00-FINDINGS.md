@@ -5936,3 +5936,21 @@ Result: icons sit in their gaps, text at its 4:3 width.
 - Not checked: 0xd27f0, the other text-with-icons routine (called from
   0xd3228 and 0x1076d0/f1 outside the message code).  Its icons use the
   builder and its text is not scaled, so it probably has the same fault.
+
+**Chapter titles, and slivers around letters (2026-12-26, slot 8: "The Gun
+Pointed at the Head of the Universe").**  Two separate faults:
+- *Stretched title.*  Titles are drawn at 0x11a86a (a direct call to
+  0x5eaa0; esi = the title: rect +0x28, justification +0x34, 0 left, 1
+  right, 2 centre), which the message patch did not cover.  The call now
+  goes through 0x10e90, which sets the same 3/4 flag and an x offset by
+  justification (0 / 160 / 80, table at 0x10fd0, kept at 0x10ff4); the glyph
+  callback adds it (0x5e844).  The right edge moves 591 -> 603 of 640, in
+  line with the health bar.
+- *Slivers.*  Not the mod's doing: Halo packs glyphs edge to edge in a
+  128x128 texture and draws each cell to its exact edges, so above 1x the
+  outer sub-pixels blend in the neighbouring glyph.  The callback's u0/v0
+  and u1/v1 are pulled in by 0.4375 texel (0x10fe0; 0x5e909, 0x5e922,
+  0x5e93a, 0x5e955).  This applies to all text, but only with the mod on.
+13 patches, 50 in all; slot 8 and slot 6 (saved with earlier versions)
+both load and take them.  Checked at 3x with a right-justified title only;
+left and centred titles, 1x (text may be slightly softer) and 4:3 are not.
