@@ -6040,7 +6040,7 @@ physical addresses, in the game state block):
   bytes, text start u16 at +0x20).  UTF-16, "|n" is a line break.
 - Object-tied waypoints are coded from the disassembly, not yet seen.
 
-**Lower-screen map: the flat cut fails on slopes (measured, not fixed yet).**
+**Lower-screen map: the flat cut failed on slopes (fixed 2026-12-26).**
 The cutaway hides everything over 0.9 units above the player's own z.  At slot
 1 (a50) the connected ground within 30 units spans 86.9-89.9 with the player
 at 87.2: 35% of it is hidden standing still, 32% at +0.1, 24% at +0.3, 16% at
@@ -6049,3 +6049,14 @@ Rendered offline: a cut that rises with distance shows the ground but also
 cliffs and other areas; a cut 0.9 above the local floor (heights flood-filled
 from the player over connected walkable faces) shows all the connected ground
 and does not depend on the player's height.
+Built that way (HaloGround.kt): walkable faces (normal z >= 0.64) on a 0.5
+unit grid, several heights to a column; heights spread from the player's floor
+in steps of up to 0.7; the shader cuts 0.9 above them.  The ground is worked
+out again only after 0.4 s on another floor, or 2 units up or down a slope,
+and blended in.  Lessons: columns out of reach must not take a height above
+the player's floor beyond 2 units (a balcony raised the cut over the hall next
+to it), and 0.60 counted a 53-degree skirting as floor.  Cost on the map
+thread: grid 8-50 ms per section, ground 0-20 ms per floor change.  Checked on
+the Thor: slots 1, 2, 5, 6, 7, 8; jumping in slot 1 (no recomputing, only the
+marker moves); dropping a storey in slot 7.  Not checked: The Library's
+overlapping floors, lifts, light bridges, flying.

@@ -107,6 +107,7 @@ class HaloCompanion(private val context: Context) : GameCompanion {
     private fun loop() {
         val live = HaloLive()
         var section: HaloSection? = null
+        var floors: HaloFloors? = null
         var lastPos: FloatArray? = null
         var lastMarkerCounts: Map<HaloMarkerKind, Int>? = null
         /* The trail: positions every TRAIL_STEP of movement, at most
@@ -132,8 +133,11 @@ class HaloCompanion(private val context: Context) : GameCompanion {
                         Log.i(TAG, "section ${snap.map}/${ref.name}: " + (section?.let {
                             "${it.tris} faces, ${it.edges} edges, ${it.clusters} rooms" } ?: "did not parse") +
                             " in ${(System.nanoTime() - t0) / 1_000_000} ms")
-                        model.scene = null
+                        model.scene = null; model.ground = null
                         lastPos = null
+                        val t1 = System.nanoTime()
+                        floors = section?.let { HaloFloors(it) }
+                        Log.i(TAG, "floors in ${(System.nanoTime() - t1) / 1_000_000} ms")
                     }
                     val sec = section?.takeIf { ref != null && it.ref == ref && it.tris > 0 }
                     if (snap.map == "ui") {                      // the main menu is a level too, with nothing in it
@@ -146,6 +150,17 @@ class HaloCompanion(private val context: Context) : GameCompanion {
                         val r = reveal(key, sec)
                         var rebuild = model.scene?.section !== sec
                         val pos = snap.pos
+                        var groundChanged = false
+                        if (pos != null) {
+                            val t2 = System.nanoTime()
+                            val g = floors?.update(pos, System.currentTimeMillis())
+                            if (g !== model.ground) {
+                                model.ground = g
+                                Log.i(TAG, "ground from ${pos.joinToString { "%.1f".format(it) }}: " +
+                                      "${g?.w} x ${g?.h} in ${(System.nanoTime() - t2) / 1_000_000} ms")
+                                groundChanged = true
+                            }
+                        }
                         if (pos != null) {
                             val c = snap.cluster
                             if (c in 0 until sec.clusters && !r.rooms[c] && !sec.boundary[c]) {
@@ -194,7 +209,7 @@ class HaloCompanion(private val context: Context) : GameCompanion {
                             model.waypoints = snap.waypoints
                             Log.i(TAG, "waypoints: " + snap.waypoints.joinToString("; ") { w -> w.joinToString { "%.1f".format(it) } })
                         }
-                        if (rebuild || moved || markersChanged || waypointsChanged) { model.changed(); lastPos = pos?.copyOf() }
+                        if (rebuild || groundChanged || moved || markersChanged || waypointsChanged) { model.changed(); lastPos = pos?.copyOf() }
                         post(levelName(snap.map), areaName(snap.map, sec.ref.name),
                              if (pos == null) "No player right now" else "",
                              snap.objective ?: "", waypointDistance(pos, snap.waypoints))
