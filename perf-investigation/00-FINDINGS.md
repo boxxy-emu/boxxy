@@ -5975,8 +5975,35 @@ all): both go through 0x10d64, which sets the flag and an x offset of a
 quarter of the menu's centre (80), so text and icons become 80 + 0.75x;
 panels (0xd19a0) do the same at 0x10dbc, except one spanning all 640, so
 backgrounds and rules still fill the width.  The main menu's HALO logo is
-drawn on such a panel, so it is still stretched.  Checked: main menu, Select
+such a panel, but a picture (1024x256, 640 used) with four horizontal lines
+running to both edges, on the same rows and colours each side.  8 more
+patches (69) draw it three times: 80-559 for the picture, then 0-80 and
+559-640 from its left 40 columns, which hold only the lines (0xd19a0 can only
+sample from u = 0, and mirrored quads are culled).  The picture uses 639
+columns: the last one blends with the empty rest of the texture and left a
+one-pixel notch at the join.  Checked: main menu, Select
 Profile, Multiplayer, pause menu; in-play HUD unchanged (slots 6 and 8).
+
+**Scopes (2026-12-26, slot 1: sniper rifle in a50).**  The scope was three
+separate things, compared with the mod off at the same moment:
+- The frame is a 640x480 mask texture laid over the screen by the
+  screen-effect pass (0x6c460); 0x6b490 sets its coordinates.  At 0x6b971 the
+  horizontal scale is divided by 3/4 about the view's centre; it clamps at its
+  edges, so the sides stay covered.  This is by the code's shape right for the
+  pistol's and rocket launcher's masks too (not seen yet).
+- Crosshair elements (0xdb322; the "2x"/"10x" label is one) are placed from
+  the centre, but the screen-third rule pushed the off-centre ones outwards.
+  They are now drawn with the flag set and width/8 at 0x10ffc.
+- The angle ticks are weapon statics placed from the top left (92 and 445
+  across, 85 down), so are the range numbers (397, 349/364).  Rule: a weapon
+  static or number 64 or more down closes up around the centre.  Of the 17
+  weapon HUDs in a50 and c40 only the sniper's qualify; all others are at 21 or
+  less.  The ticks' blue layer comes from a second quad builder, 0xe0a30,
+  which no earlier patch covered; only those ticks use it for weapons.
+39 patches (108), in padding between functions (0x69551-0x6a19b,
+0xd8b61-0xdc41f): the header page is full.  Ticks, frame and label land where
+the unmodded game has them.  Not seen: range numbers, pistol and rocket
+scopes, split screen.
 
 **Emulator bug found on the way, fixed: native x87 lost a value when a store
 hit the page its own code is on.**  0x10d64 did `fildl 0x10ffc; fstps
@@ -6012,3 +6039,13 @@ physical addresses, in the game state block):
   HUD message tag (+0x5A0): text size +0, text +0xC, messages +0x20 (64
   bytes, text start u16 at +0x20).  UTF-16, "|n" is a line break.
 - Object-tied waypoints are coded from the disassembly, not yet seen.
+
+**Lower-screen map: the flat cut fails on slopes (measured, not fixed yet).**
+The cutaway hides everything over 0.9 units above the player's own z.  At slot
+1 (a50) the connected ground within 30 units spans 86.9-89.9 with the player
+at 87.2: 35% of it is hidden standing still, 32% at +0.1, 24% at +0.3, 16% at
++0.6 (offline, from the exported section), so any jump or step redraws it.
+Rendered offline: a cut that rises with distance shows the ground but also
+cliffs and other areas; a cut 0.9 above the local floor (heights flood-filled
+from the player over connected walkable faces) shows all the connected ground
+and does not depend on the player's height.

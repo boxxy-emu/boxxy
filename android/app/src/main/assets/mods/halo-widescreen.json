@@ -6,7 +6,7 @@
   "description": "Renders a true 16:9 view, HUD included.",
   "author": "Boxxy",
   "aspect": "16:9",
-  "notes": "For the USA Rev 2 disc (default.xbe). The frustum builder at 0x5c5e0 takes the viewport width; this multiplies it by 3/4 (jmp at 0x5c613 into two padding caves), which widens the horizontal view by 4/3 and leaves the vertical one. Portal culling also projects each visible portal's bounds onto the screen at 0x5bfd0 with its own width/height aspect, then builds that portal's frustum with the builder: the same 3/4 goes there too (jmp at 0x5c02e into caves at 0x5b831 and 0x5c0b7), or walls near the sides are culled and the clear colour shows through (FINDINGS DA). HUD (FINDINGS DB): every HUD element is built by 0xe1320 from an anchor point plus corner offsets. Its x offsets are multiplied by 3/4 (jmp at 0xe13cf into caves at 0xe1672 and 0xe1822), so each element keeps its shape, and its anchor x becomes (3x + 320k)/4 with k the screen third it is in (jmp at 0xe13e4 into caves at 0xe2631, 0xe2641 and 0xe04a3), so elements keep their places relative to their edge. The motion tracker's blip and pulse layer is a separate square quad around the tracker's centre (0x6e5c1): its centre x gets the same remap and its horizontal half-size 3/4 (jmp at 0x6e5c1 into a chain of eleven caves, and the four x terms read the new half-size). On-screen messages (\"Hold X to swap for ...\") mix text with button and weapon icons on one line: 0xdf760 draws them, so it sets a flag at 0x10ff0 while it runs (jmps at 0xdf760 and 0xe0260); while the flag is set the glyph callback 0x5e7e0 multiplies x by 3/4 (jmp at 0x5e83c), and the icons' anchors skip the screen-third shift (jmp at 0xe13eb). That code sits in the zeroed tail of the XBE header page, 0x10e00-0x10fe3. Chapter titles are drawn at 0x11a86a: that call goes through 0x10e90, which sets the same flag and an x offset for the title's justification (0, 160 or 80 from the table at 0x10fd0, kept at 0x10ff4), which the glyph callback adds (jmp at 0x5e844), so a right-aligned title keeps its place at the right. All text: glyphs are packed edge to edge in one texture, so above 1x the letters' edges picked up slivers of their neighbours; the glyph's texture coordinates are pulled in by 0.4375 texel (0x10fe0, jmps at 0x5e909, 0x5e922, 0x5e93a and 0x5e955). Waypoints: the game projects them with the widened frustum, so their x is already right, but the builder's screen-third shift moved them. 0xde2d0 draws one (icon, then distance digits): the icon's call at 0xde724 goes through 0x10d00, which sets the flag and keeps a quarter of the icon's x at 0x10ffc; the builder adds that (jmp at 0xe13f6), so the icon stays put and the digits close up around it by 3/4; 0x10d30 clears both (jmp at 0xde8a0). Menus (the pause menu and the rest of Halo's menu system): both places that draw a menu's root (0xd3682, 0xd38a3) go through 0x10d64, which sets the flag and an x offset of a quarter of the menu's centre (0x10ff4 for text, 0x10ffc for button icons; 80 on a full screen), so text and icons shrink by 3/4 around the centre; panels (0xd19a0) do the same at 0x10dbc (jmp at 0xd1c1d), except one that spans the whole screen. The float offset goes to 0x10ff4 by way of the stack (fstps then pop): an x87 store straight into the code's own page loses its value under Boxxy's native x87. Save states keep the patched bytes they were made with, so changes to this mod must only add patches at new addresses: altering an existing one stops the mod applying to older saves.",
+  "notes": "For the USA Rev 2 disc (default.xbe). The frustum builder at 0x5c5e0 takes the viewport width; this multiplies it by 3/4 (jmp at 0x5c613 into two padding caves), which widens the horizontal view by 4/3 and leaves the vertical one. Portal culling also projects each visible portal's bounds onto the screen at 0x5bfd0 with its own width/height aspect, then builds that portal's frustum with the builder: the same 3/4 goes there too (jmp at 0x5c02e into caves at 0x5b831 and 0x5c0b7), or walls near the sides are culled and the clear colour shows through (FINDINGS DA). HUD (FINDINGS DB): every HUD element is built by 0xe1320 from an anchor point plus corner offsets. Its x offsets are multiplied by 3/4 (jmp at 0xe13cf into caves at 0xe1672 and 0xe1822), so each element keeps its shape, and its anchor x becomes (3x + 320k)/4 with k the screen third it is in (jmp at 0xe13e4 into caves at 0xe2631, 0xe2641 and 0xe04a3), so elements keep their places relative to their edge. The motion tracker's blip and pulse layer is a separate square quad around the tracker's centre (0x6e5c1): its centre x gets the same remap and its horizontal half-size 3/4 (jmp at 0x6e5c1 into a chain of eleven caves, and the four x terms read the new half-size). On-screen messages (\"Hold X to swap for ...\") mix text with button and weapon icons on one line: 0xdf760 draws them, so it sets a flag at 0x10ff0 while it runs (jmps at 0xdf760 and 0xe0260); while the flag is set the glyph callback 0x5e7e0 multiplies x by 3/4 (jmp at 0x5e83c), and the icons' anchors skip the screen-third shift (jmp at 0xe13eb). That code sits in the zeroed tail of the XBE header page, 0x10e00-0x10fe3. Chapter titles are drawn at 0x11a86a: that call goes through 0x10e90, which sets the same flag and an x offset for the title's justification (0, 160 or 80 from the table at 0x10fd0, kept at 0x10ff4), which the glyph callback adds (jmp at 0x5e844), so a right-aligned title keeps its place at the right. All text: glyphs are packed edge to edge in one texture, so above 1x the letters' edges picked up slivers of their neighbours; the glyph's texture coordinates are pulled in by 0.4375 texel (0x10fe0, jmps at 0x5e909, 0x5e922, 0x5e93a and 0x5e955). Waypoints: the game projects them with the widened frustum, so their x is already right, but the builder's screen-third shift moved them. 0xde2d0 draws one (icon, then distance digits): the icon's call at 0xde724 goes through 0x10d00, which sets the flag and keeps a quarter of the icon's x at 0x10ffc; the builder adds that (jmp at 0xe13f6), so the icon stays put and the digits close up around it by 3/4; 0x10d30 clears both (jmp at 0xde8a0). Menus (the pause menu and the rest of Halo's menu system): both places that draw a menu's root (0xd3682, 0xd38a3) go through 0x10d64, which sets the flag and an x offset of a quarter of the menu's centre (0x10ff4 for text, 0x10ffc for button icons; 80 on a full screen), so text and icons shrink by 3/4 around the centre; panels (0xd19a0) do the same at 0x10dbc (jmp at 0xd1c1d), except one that spans the whole screen. The float offset goes to 0x10ff4 by way of the stack (fstps then pop): an x87 store straight into the code's own page loses its value under Boxxy's native x87. The main menu's HALO logo (bitmap 0xe2870111, 1024x256, spanning the screen; call at 0xd3445 through 0x10e2d, 0x10f12 and 0x10f80) is drawn three times by 0x10cc8: 80-559 for the picture (639 of its 640 columns: the last blends with the empty rest of the texture and would notch the lines), and 0-80 and 559-640 from its left 40 columns, which hold only its horizontal lines, so those still reach both edges. Scopes: the frame is a full-screen mask texture whose coordinates 0x6b490 sets up; at 0x6b971 its horizontal scale is divided by 3/4 about the view's centre (it clamps at its edges, so the sides stay covered). Weapon crosshair elements (drawn at 0xdb322) are placed from the centre, so they are drawn with the flag set and an eighth of the view's width at 0x10ffc, which closes them up around the centre. So are weapon elements 64 or more down from the top (calls at 0xdbe9f, 0xdc011 and 0xdc0f0): only the sniper scope's ticks and range numbers. The ticks' blue layer comes from a second quad builder, 0xe0a30, which gets the same mapping while the flag is set (jmps at 0xe0bce and 0xe0be3). This code is in the padding between functions. Save states keep the patched bytes they were made with, so changes to this mod must only add patches at new addresses: altering an existing one stops the mod applying to older saves.",
   "patches": [
     {
       "address": "0x5c2f1",
@@ -312,6 +312,241 @@
       "address": "0xd38a3",
       "original": "e8 a8 f9 ff ff",
       "patched": "e8 bc d4 f3 ff"
+    },
+    {
+      "address": "0x10f54",
+      "original": "00 00 00 00 00 00 00 00",
+      "patched": "00 00 00 00 00 01 7f 02"
+    },
+    {
+      "address": "0x10df4",
+      "original": "00 00 00 00 00",
+      "patched": "e9 a7 0b 0c 00"
+    },
+    {
+      "address": "0x10f32",
+      "original": "00 00 00 00 00",
+      "patched": "e9 69 0a 0c 00"
+    },
+    {
+      "address": "0x10e2d",
+      "original": "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "patched": "8b 4c 24 04 81 79 04 00 04 00 01 75 ba e9 d3 00 00 00"
+    },
+    {
+      "address": "0x10f12",
+      "original": "00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "patched": "81 79 20 11 01 87 e2 75 17 e9 60 00 00 00"
+    },
+    {
+      "address": "0x10cc8",
+      "original": "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "patched": "03 03 03 4b 04 51 50 ff 74 24 28 ff 74 24 28 ff 74 24 28 ff 74 24 28 ff 74 24 28 89 d0 8d 54 24 14 e8 b2 0c 0c 00 83 c4 08 c3 00 00 00 00 00 00 00 01 28 00"
+    },
+    {
+      "address": "0x10f80",
+      "original": "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "patched": "53 57 89 c7 89 d3 c6 05 f0 0f 01 00 00 b8 00 00 50 00 b9 00 00 af ff ba 54 0f 01 00 e8 27 fd ff ff 31 c0 b9 00 00 d0 fd ba f4 0c 01 00 e8 16 fd ff ff b8 00 00 2f 02 31 c9 ba f4 0c 01 00 e8 05 fd ff ff c6 05 f0 0f 01 00 01 5f 5b c2 14 00"
+    },
+    {
+      "address": "0xd3445",
+      "original": "e8 56 e5 ff ff",
+      "patched": "e8 e3 d9 f3 ff"
+    },
+    {
+      "address": "0x69551",
+      "original": "90 90 90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "d8 4c 24 34 d8 44 24 70 e9 a3 00 00 00"
+    },
+    {
+      "address": "0x69601",
+      "original": "90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "d9 44 24 34 d9 c0 e9 17 02 00 00"
+    },
+    {
+      "address": "0x69823",
+      "original": "90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "d8 35 60 0c 1f 00 e9 93 08 00 00"
+    },
+    {
+      "address": "0x6a0c1",
+      "original": "90 90 90 90 90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "d9 54 24 34 d9 54 24 64 de e9 e9 11 00 00 00"
+    },
+    {
+      "address": "0x6a0e1",
+      "original": "90 90 90 90 90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "d8 4c 24 54 d8 0d a0 0a 1f 00 e9 a1 00 00 00"
+    },
+    {
+      "address": "0x6a191",
+      "original": "90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "de c1 d9 5c 24 70 e9 e1 17 00 00"
+    },
+    {
+      "address": "0x6b971",
+      "original": "d8 4c 24 34 d8 44 24 70 d9 5c 24 70",
+      "patched": "e9 db db ff ff 90 90 90 90 90 90 90"
+    },
+    {
+      "address": "0xdc283",
+      "original": "90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "8f 05 f8 0f 01 00 e9 25 00 00 00"
+    },
+    {
+      "address": "0xdc2b3",
+      "original": "90 90 90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "c6 05 f0 0f 01 00 01 50 e9 23 00 00 00"
+    },
+    {
+      "address": "0xdc2e3",
+      "original": "90 90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "0f bf 05 c2 eb 2f 00 e9 24 00 00 00"
+    },
+    {
+      "address": "0xdc313",
+      "original": "90 90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "66 2b 05 be eb 2f 00 e9 24 00 00 00"
+    },
+    {
+      "address": "0xdc343",
+      "original": "90 90 90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "c1 e8 03 a3 fc 0f 01 00 e9 23 00 00 00"
+    },
+    {
+      "address": "0xdc373",
+      "original": "90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "58 e8 17 52 00 00 e9 25 00 00 00"
+    },
+    {
+      "address": "0xdc3a3",
+      "original": "90 90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "c6 05 f0 0f 01 00 00 e9 02 00 00 00"
+    },
+    {
+      "address": "0xdc3b1",
+      "original": "90 90 90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "83 25 fc 0f 01 00 00 ff 25 f8 0f 01 00"
+    },
+    {
+      "address": "0xdb322",
+      "original": "e8 69 62 00 00",
+      "patched": "e8 5c 0f 00 00"
+    },
+    {
+      "address": "0xd8b61",
+      "original": "90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "8f 05 f8 0f 01 00 e9 c7 00 00 00"
+    },
+    {
+      "address": "0xd8c33",
+      "original": "90 90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "c6 05 f0 0f 01 00 01 e9 f2 02 00 00"
+    },
+    {
+      "address": "0xd8f31",
+      "original": "90 90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "0f bf 0d c2 eb 2f 00 e9 14 00 00 00"
+    },
+    {
+      "address": "0xd8f51",
+      "original": "90 90 90 90 90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "66 2b 0d be eb 2f 00 c1 e9 03 e9 e1 02 00 00"
+    },
+    {
+      "address": "0xd9241",
+      "original": "90 90 90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "89 0d fc 0f 01 00 ff d0 e9 55 31 00 00"
+    },
+    {
+      "address": "0xd9373",
+      "original": "90 90 90 90 90 90 90 90 90 90 90 90 90 57",
+      "patched": "8b 4c 24 0c 66 83 79 02 40 e9 21 00 00 00"
+    },
+    {
+      "address": "0xd93a2",
+      "original": "90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "0f 8c 88 84 00 00 e9 04 00 00 00"
+    },
+    {
+      "address": "0xd93b1",
+      "original": "90 90 90 90 90 90 90 90 90 90",
+      "patched": "b8 30 18 0e 00 e9 a6 f7 ff ff"
+    },
+    {
+      "address": "0xdbe9f",
+      "original": "e8 8c 59 00 00",
+      "patched": "e8 cf d4 ff ff"
+    },
+    {
+      "address": "0xd9421",
+      "original": "90 90 90 90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "8b 4c 24 0c 66 83 79 02 40 e9 13 00 00 00"
+    },
+    {
+      "address": "0xd9442",
+      "original": "90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "0f 8c 18 86 00 00 e9 96 10 00 00"
+    },
+    {
+      "address": "0xda4e3",
+      "original": "90 90 90 90 90 90 90 90 90 90",
+      "patched": "b8 60 1a 0e 00 e9 74 e6 ff ff"
+    },
+    {
+      "address": "0xdc011",
+      "original": "e8 4a 5a 00 00",
+      "patched": "e8 0b d4 ff ff"
+    },
+    {
+      "address": "0xdc0f0",
+      "original": "e8 6b 59 00 00",
+      "patched": "e8 2c d3 ff ff"
+    },
+    {
+      "address": "0xda531",
+      "original": "90 90 90 90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "d8 0a 80 3d f0 0f 01 00 00 e9 02 00 00 00"
+    },
+    {
+      "address": "0xda541",
+      "original": "90 90 90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "74 06 d8 0d 60 0c 1f 00 e9 15 00 00 00"
+    },
+    {
+      "address": "0xda563",
+      "original": "90 90 90 90 90 90 90 90 90",
+      "patched": "d9 5c 24 20 e9 68 66 00 00"
+    },
+    {
+      "address": "0xe0bce",
+      "original": "d8 0a d9 5c 24 20",
+      "patched": "e9 5e 99 ff ff 90"
+    },
+    {
+      "address": "0xda573",
+      "original": "90 90 90 90 90",
+      "patched": "e9 49 1e 00 00"
+    },
+    {
+      "address": "0xdc3c1",
+      "original": "90 90 90 90 90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "0f bf 12 80 3d f0 0f 01 00 00 e9 32 00 00 00"
+    },
+    {
+      "address": "0xdc402",
+      "original": "90 90 90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "74 06 8d 14 52 c1 fa 02 e9 02 00 00 00"
+    },
+    {
+      "address": "0xdc411",
+      "original": "90 90 90 90 90 90 90 90 90 90 90 90 90 90 90",
+      "patched": "03 15 fc 0f 01 00 03 54 24 48 e9 ca 47 00 00"
+    },
+    {
+      "address": "0xe0be3",
+      "original": "0f bf 12 03 54 24 48",
+      "patched": "e9 8b 99 ff ff 90 90"
     }
   ]
 }
