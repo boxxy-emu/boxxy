@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.boxxy.R
 import com.boxxy.companion.GameCompanion
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
@@ -56,6 +57,9 @@ class HaloCompanion(private val context: Context) : GameCompanion {
     private val main = Handler(Looper.getMainLooper())
     private val level = mutableStateOf("")
     private val area = mutableStateOf("")
+    private val objective = mutableStateOf("")
+    /** Distance to the nearest waypoint, as the game's HUD writes it. */
+    private val distance = mutableStateOf("")
     private val status = mutableStateOf("Waiting for Halo to load a level")
     private val askClear = mutableStateOf(false)
     private val store = RevealStore(java.io.File(context.filesDir, "companion/halo"))
@@ -184,9 +188,16 @@ class HaloCompanion(private val context: Context) : GameCompanion {
                             lastMarkerCounts = counts
                         }
                         model.markers = snap.markers
-                        if (rebuild || moved || markersChanged) { model.changed(); lastPos = pos?.copyOf() }
+                        val waypointsChanged = model.waypoints.size != snap.waypoints.size ||
+                            model.waypoints.indices.any { !model.waypoints[it].contentEquals(snap.waypoints[it]) }
+                        if (waypointsChanged) {
+                            model.waypoints = snap.waypoints
+                            Log.i(TAG, "waypoints: " + snap.waypoints.joinToString("; ") { w -> w.joinToString { "%.1f".format(it) } })
+                        }
+                        if (rebuild || moved || markersChanged || waypointsChanged) { model.changed(); lastPos = pos?.copyOf() }
                         post(levelName(snap.map), areaName(snap.map, sec.ref.name),
-                             if (pos == null) "No player right now" else "")
+                             if (pos == null) "No player right now" else "",
+                             snap.objective ?: "", waypointDistance(pos, snap.waypoints))
                     }
                 }
                 saveDirty(force = false)
@@ -202,9 +213,10 @@ class HaloCompanion(private val context: Context) : GameCompanion {
         }
     }
 
-    private fun post(l: String, a: String, s: String) {
-        if (level.value == l && area.value == a && status.value == s) return
-        main.post { level.value = l; area.value = a; status.value = s }
+    private fun post(l: String, a: String, s: String, o: String = "", d: String = "") {
+        if (level.value == l && area.value == a && status.value == s &&
+            objective.value == o && distance.value == d) return
+        main.post { level.value = l; area.value = a; status.value = s; objective.value = o; distance.value = d }
     }
 
     private fun revealRoomGround(sec: HaloSection, r: Reveal, c: Int) {
@@ -263,6 +275,13 @@ class HaloCompanion(private val context: Context) : GameCompanion {
                  * still tracked, for "clear this area". */
                 Text(level.value.uppercase(), style = HUD.copy(fontSize = 17.sp, color = cyan),
                      modifier = Modifier.weight(1f))
+                if (distance.value.isNotEmpty()) {
+                    Text("\u25C6 " + distance.value, style = HUD.copy(fontSize = 15.sp, color = Color(0xFFFF9466)))
+                }
+            }
+            if (objective.value.isNotEmpty()) {
+                Text(objective.value, style = HUD.copy(fontSize = 14.sp, letterSpacing = 0.5.sp, color = Color(0xFFDCEFF7)),
+                     modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = 3.dp))
             }
             Spacer(Modifier.height(6.dp))
             val shape = RoundedCornerShape(6.dp)
@@ -322,6 +341,8 @@ class HaloCompanion(private val context: Context) : GameCompanion {
         private const val CEILING = -70; private const val FLOOR = 70   // face normal z x100
         private const val BIG_ROOM = 150f                 // rooms larger than this reveal by sight
         private const val SIGHT = 30f
+        private const val METRES = 3.048f                // per world unit, as Halo's HUD counts
+        private const val EYE = 0.62f                     // the player's eyes above their feet
         private const val SAVE_EVERY_MS = 3000L
         private const val CLEAR_AREA = 1; private const val CLEAR_ALL = 2
 
@@ -331,6 +352,13 @@ class HaloCompanion(private val context: Context) : GameCompanion {
         private fun dist(a: FloatArray, b: FloatArray): Float {
             val dx = a[0] - b[0]; val dy = a[1] - b[1]; val dz = a[2] - b[2]
             return sqrt(dx*dx + dy*dy + dz*dz)
+        }
+
+        /** To the nearest waypoint from the player's eyes, in whole metres; "" with none. */
+        private fun waypointDistance(pos: FloatArray?, waypoints: List<FloatArray>): String {
+            if (pos == null || waypoints.isEmpty()) return ""
+            val eye = floatArrayOf(pos[0], pos[1], pos[2] + EYE)
+            return "${(waypoints.minOf { dist(eye, it) } * METRES).roundToInt()} m"
         }
 
         private val LEVELS = mapOf(

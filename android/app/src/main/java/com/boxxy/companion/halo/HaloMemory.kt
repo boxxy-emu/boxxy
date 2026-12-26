@@ -45,6 +45,10 @@ data class HaloSnapshot(
     val fwd: FloatArray?,
     /** Other things around the player worth showing (see [HaloLive.markers]). */
     val markers: List<HaloMarker> = emptyList(),
+    /** The game's own waypoints on screen now: world positions. */
+    val waypoints: List<FloatArray> = emptyList(),
+    /** The mission objective, as the pause screen has it, or null. */
+    val objective: String? = null,
 )
 
 enum class HaloMarkerKind { ENEMY, ALLY, NEUTRAL, VEHICLE, WEAPON, HEALTH }
@@ -54,6 +58,7 @@ data class HaloMarker(val kind: HaloMarkerKind, val x: Float, val y: Float, val 
 class HaloLive {
     private var key: Pair<Long, Int>? = null
     private var tagArray = 0L
+    private var scnrData = 0L
     var map: String? = null; private set
     var sections: List<HaloSectionRef> = emptyList(); private set
     private var obj = -1L
@@ -76,7 +81,7 @@ class HaloLive {
         val scnrEntry = GuestRam.read(phys(arr) + (scnr and 0xFFFF) * 32, 32) ?: return false
         if (u32(scnrEntry, 12) != scnr) return false
         map = GuestRam.cstr(phys(u32(scnrEntry, 16)))?.substringAfterLast('\\')
-        val scnrData = phys(u32(scnrEntry, 20))
+        scnrData = phys(u32(scnrEntry, 20))
         val refl = GuestRam.read(scnrData + 0x5A4, 12) ?: return false
         val n = refl.getInt(0)
         if (n !in 0..64) return false
@@ -90,6 +95,78 @@ class HaloLive {
         key = scnr to count
         obj = -1L
         return true
+    }
+
+    /**
+     * The first player's waypoints ("nav points"), from the game's table (4
+     * per player, 12 bytes each; found on the Thor, 2026-12-26): the icon type
+     * (s16, -1 none) at 0, what it is tied to in the low 4 bits at 2 (0 a
+     * cutscene flag, 1 an object), height above that at 4, the flag's index or
+     * the object's handle at 8.  Flags are the scenario's: 92 bytes each, the
+     * position at 0x24.
+     */
+    private fun waypoints(): List<FloatArray> {
+        val t = GuestRam.read(NAV_POINTS, 4 * 12) ?: return emptyList()
+        val out = ArrayList<FloatArray>()
+        for (i in 0 until 4) {
+            if (t.getShort(i * 12).toInt() == -1) continue
+            val up = t.getFloat(i * 12 + 4)
+            val at = u32(t, i * 12 + 8)
+            val p = when (u16(t, i * 12 + 2) and 0xF) {
+                0 -> flagPosition(at)
+                1 -> objectPosition(at)
+                else -> null                                     // multiplayer goals
+            } ?: continue
+            p[2] += up
+            if (p.all { it.isFinite() && it < 1e5f && it > -1e5f }) out += p
+        }
+        return out
+    }
+
+    private fun flagPosition(index: Long): FloatArray? {
+        val refl = GuestRam.read(scnrData + 0x4E4, 8) ?: return null
+        if (index >= u32(refl, 0).coerceAtMost(4096)) return null
+        val p = GuestRam.read(phys(u32(refl, 4)) + index * 92 + 0x24, 12) ?: return null
+        return FloatArray(3) { p.getFloat(it * 4) }
+    }
+
+    private fun objectPosition(handle: Long): FloatArray? {
+        val oh = GuestRam.read(OBJECT_HDR, 0x38) ?: return null
+        val i = handle and 0xFFFF
+        if (i >= u16(oh, 0x20)) return null
+        val e = GuestRam.read(phys(u32(oh, 0x34)) + i * 12, 12) ?: return null
+        if (u16(e, 0).toLong() != handle shr 16) return null       // gone, its slot reused
+        val o = GuestRam.read(phys(u32(e, 8)), PARENT + 4) ?: return null
+        return FloatArray(3) { o.getFloat(0x0C + it * 4) }
+    }
+
+    /**
+     * The current objective: the game keeps a pointer to a message in the
+     * level's HUD message tag (scenario +0x5A0).  The tag: text size at 0 and
+     * address at 0xC; elements (2 bytes: type, length) at 0x14; messages (64
+     * bytes: name, u16 text start at 0x20, u16 first element at 0x22) at 0x20.
+     * Text is UTF-16, "|n" a line break.  Null unless the pointer is to one of
+     * this level's messages.
+     */
+    private fun objective(): String? {
+        val msg = GuestRam.read(OBJECTIVE, 4)?.let { u32(it, 0) } ?: return null
+        if (msg == 0L) return null
+        val tagId = GuestRam.read(scnrData + 0x5A0, 4)?.let { u32(it, 0) } ?: return null
+        if (tagId == 0xFFFFFFFFL) return null
+        val entry = GuestRam.read(phys(tagArray) + (tagId and 0xFFFF) * 32, 32) ?: return null
+        if (u32(entry, 12) != tagId) return null
+        val tag = GuestRam.read(phys(u32(entry, 20)), 0x2C) ?: return null
+        val off = msg - u32(tag, 0x24)
+        if (off < 0 || off % 64 != 0L || off / 64 >= u32(tag, 0x20)) return null
+        val m = GuestRam.read(phys(msg) + 0x20, 2) ?: return null
+        val start = u16(m, 0) * 2L; val size = u32(tag, 0)
+        if (start >= size) return null
+        val len = (size - start).coerceAtMost(512).toInt()
+        val text = GuestRam.read(phys(u32(tag, 0x0C)) + start, len) ?: return null
+        val sb = StringBuilder()
+        for (k in 0 until len / 2) { val c = text.getChar(k * 2); if (c == '\u0000') break; sb.append(c) }
+        return sb.toString().replace("|n", " ").replace(Regex("\\s+"), " ")
+            .trim().removePrefix("\u00BB").trim().ifEmpty { null }
     }
 
     private fun findObject(): Long {
@@ -184,22 +261,27 @@ class HaloLive {
             GuestRam.read(s.tagEntry + 20, 4)?.let { u32(it, 0) != 0L } == true
         }
         val section = loaded.singleOrNull()
+        val goal = objective()
         val now = System.currentTimeMillis()
         if (obj < 0 || now - objAt > 2000) { obj = findObject(); objAt = now }
-        if (obj < 0) return HaloSnapshot(map, section, -1, null, null)
+        if (obj < 0) return HaloSnapshot(map, section, -1, null, null, objective = goal)
         /* Through the parent field (PARENT), for the vehicle the player rides in. */
-        val o = GuestRam.read(obj, PARENT + 4) ?: return HaloSnapshot(map, section, -1, null, null)
+        val o = GuestRam.read(obj, PARENT + 4) ?: return HaloSnapshot(map, section, -1, null, null, objective = goal)
         val pos = floatArrayOf(o.getFloat(0x0C), o.getFloat(0x10), o.getFloat(0x14))
         val fwd = floatArrayOf(o.getFloat(0x24), o.getFloat(0x28), o.getFloat(0x2C))
-        if (pos.any { it.isNaN() || it > 1e5f || it < -1e5f }) return HaloSnapshot(map, section, -1, null, null)
+        if (pos.any { it.isNaN() || it > 1e5f || it < -1e5f }) return HaloSnapshot(map, section, -1, null, null, objective = goal)
         val cluster = u16(o, 0x4C).let { if (it == 0xFFFF) -1 else it }
-        return HaloSnapshot(map, section, cluster, pos, fwd, markers(pos, u32(o, PARENT)))
+        return HaloSnapshot(map, section, cluster, pos, fwd, markers(pos, u32(o, PARENT)), waypoints(), goal)
     }
 
     companion object {
         const val TAG_INDEX = 0x3A6000L
         const val PLAYERS_HDR = 0x213C50L
         const val OBJECT_HDR = 0xB9370L
+        /** The waypoint table, and the pointer to the current objective, both in
+         *  the game state block, which is always at the same place. */
+        const val NAV_POINTS = 0x628B0L
+        const val OBJECTIVE = 0x62550L
         /** In an object: the parent object's handle (0xFFFFFFFF: none). */
         private const val PARENT = 0x74
         /** World units (about 3 m each): units this close show, about Halo's

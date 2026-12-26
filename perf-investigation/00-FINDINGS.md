@@ -5991,3 +5991,13 @@ fstps to the stack, then an integer pop.  A fix would spill the FP registers
 before stores, or on that exit; the cost is unmeasured.  Whether any game
 hits it is unknown.
 
+**Waypoints and the objective in guest RAM** (for the lower-screen map;
+physical addresses, in the game state block):
+- 0x628b0: nav points, 4 per player, 12 bytes: icon s16 (-1 none), low
+  nibble of +2 = 0 cutscene flag / 1 object / 2 multiplayer goal, float
+  height at +4, flag index or object handle at +8.  Flags: scenario +0x4E4,
+  92 bytes, name +4, position +0x24.  One world unit is 3.048 m on the HUD.
+- 0x62550: pointer to the current objective, a message of the scenario's
+  HUD message tag (+0x5A0): text size +0, text +0xC, messages +0x20 (64
+  bytes, text start u16 at +0x20).  UTF-16, "|n" is a line break.
+- Object-tied waypoints are coded from the disassembly, not yet seen.

@@ -19,6 +19,7 @@ import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * What the map draws, built off the GL thread by [HaloCompanion] and handed
@@ -294,8 +295,56 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
                 glUniform4f(uColor, 1f, 1f, 1f, 1f); glDrawArrays(GL_TRIANGLES, 0, 6)
                 glUniform4f(uColor, 1f, 1f, 1f, 0.9f); glDrawArrays(GL_LINE_STRIP, 6, 41)
             }
+            // 7. Waypoints, always in sight.
+            for (w in model.waypoints) drawWaypoint(w)
             glDisable(GL_BLEND); glDepthMask(true)
             if (moving) requestRender()
+        }
+
+        /**
+         * A waypoint, in the game's orange, the same size at any zoom: a
+         * diamond where it is, or, when that is off the view, an arrow at the
+         * edge pointing to it.
+         */
+        private fun drawWaypoint(w: FloatArray) {
+            val p = project(w[0], w[1], w[2])
+            var x = 0f; var y = 0f
+            val inside = p != null && abs(p[0]) <= EDGE && abs(p[1]) <= EDGE
+            var angle = 0f
+            if (inside) { x = p!![0]; y = p[1] } else {
+                // Which way it lies on screen: a short step towards it from the view's centre.
+                val dx = w[0] - target[0]; val dy = w[1] - target[1]; val dz = w[2] - target[2]
+                val n = max(1e-3f, sqrt(dx * dx + dy * dy + dz * dz))
+                val s = project(target[0] + dx / n, target[1] + dy / n, target[2] + dz / n) ?: return
+                val m = max(abs(s[0]), abs(s[1]))
+                if (m < 1e-6f) return
+                x = s[0] / m * EDGE; y = s[1] / m * EDGE
+                angle = Math.toDegrees(atan2(s[1], s[0] * aspect).toDouble()).toFloat()
+            }
+            glDisable(GL_DEPTH_TEST)
+            glUniform1f(uCut, 1f); glUniform1f(uEdge, 0f)
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0)
+            glBindBuffer(GL_ARRAY_BUFFER, markerVbo)
+            glVertexAttribPointer(0, 3, GL_FLOAT, false, 0, 0)
+            fun shape(scale: Float, r: Float, g: Float, b: Float) {
+                Matrix.setIdentityM(tmp, 0)
+                Matrix.translateM(tmp, 0, x, y, 0f)
+                Matrix.scaleM(tmp, 0, scale / aspect, scale, 1f)
+                Matrix.rotateM(tmp, 0, angle, 0f, 0f, 1f)
+                glUniformMatrix4fv(uMvp, 1, false, tmp, 0)
+                glUniform4f(uColor, r, g, b, 1f)
+                if (inside) glDrawArrays(GL_TRIANGLE_FAN, 65, 6) else glDrawArrays(GL_TRIANGLES, 0, 6)
+            }
+            shape(WAYPOINT * 1.45f, 0.016f, 0.027f, 0.051f)      // a dark rim, so it stands out on lines
+            shape(WAYPOINT, 1f, 0.58f, 0.40f)
+        }
+
+        /** Where a world point falls on the view (-1..1 each way); null behind the camera. */
+        private fun project(x: Float, y: Float, z: Float): FloatArray? {
+            val w = mvp[3] * x + mvp[7] * y + mvp[11] * z + mvp[15]
+            if (w <= 0.01f) return null
+            return floatArrayOf((mvp[0] * x + mvp[4] * y + mvp[8] * z + mvp[12]) / w,
+                                (mvp[1] * x + mvp[5] * y + mvp[9] * z + mvp[13]) / w)
         }
 
         private fun drawElems(i: Int, mode: Int) {
@@ -313,6 +362,8 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
         /** Markers this far above the player still show (about 10 m: a
          *  storey, and the Monitor hovering 3 units up). */
         const val STOREY = 3.5f
+        /** Waypoints: half-size, and how far out they stay (of the half-view). */
+        const val WAYPOINT = 0.035f; const val EDGE = 0.92f
     }
 
     private fun program(vs: String, fs: String): Int {
@@ -337,6 +388,8 @@ class HaloMapModel {
     @Volatile var fwd: FloatArray? = null
     /** Units, vehicles and pickups near the player. */
     @Volatile var markers: List<HaloMarker> = emptyList()
+    /** The game's waypoints: world positions. */
+    @Volatile var waypoints: List<FloatArray> = emptyList()
     /** Where the player has walked: x, y, z, opacity per point, oldest first. */
     @Volatile var trail: FloatArray? = null
     /* The opening view: tilted like an isometric map (45 degrees, so walls
