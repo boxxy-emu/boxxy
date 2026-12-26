@@ -5914,3 +5914,25 @@ The stack slots are the dead argument block of the earlier
 SetVertexShaderConstant call; eax/ecx are dead there.  Result: the pulse
 ring is round and centred on the disc and blips land inside it, as a
 temporary mod and then as the built-in mod (29 patches).
+
+**Messages with inline icons (2026-12-25, slot 8: "Hold X to swap for
+<weapon>").**  The X overlapped "Hold" and the weapon icon sat far right:
+the text was still drawn in the stretched 4:3 layout, while the icons go
+through the HUD builder and were remapped, the weapon icon (anchor x about
+245) with the middle third's +80 as well.  0xdf760 draws the whole message
+(ret 4, one exit at 0xe025d): text through 0x5eaa0, whose glyph callback is
+0x5e7e0 (arg 3 = x, arg 7 = width), icons through 0xdf520 -> 0xe14f0 -> the
+builder, all sharing one pen in 640-wide space, so only the final drawing
+needs mapping.  Patch (8 more, 37 in all): a flag at 0x10ff0 set at 0xdf760
+and cleared at 0xe0260; while it is set, glyph x0 and x1 are multiplied by
+3/4 (0x5e83c) and the builder's anchor drops the 80k third shift (0xe13eb,
+ebx still holds 320k).  The code is in the zeroed tail of the XBE header
+page (file bytes 0xcc8-0xfff are zero), which is far roomier than the caves.
+Result: icons sit in their gaps, text at its 4:3 width.
+- **Only ever add patches to this mod.**  Save states keep the patched
+  bytes, and ModRunner waits if any patch finds neither its original nor its
+  patched bytes, so editing an existing patch would stop the whole mod on
+  older saves.  Adding new addresses is fine.
+- Not checked: 0xd27f0, the other text-with-icons routine (called from
+  0xd3228 and 0x1076d0/f1 outside the message code).  Its icons use the
+  builder and its text is not scaled, so it probably has the same fault.
