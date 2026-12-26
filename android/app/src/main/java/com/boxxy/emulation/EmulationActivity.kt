@@ -13,6 +13,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
 import android.graphics.drawable.StateListDrawable
 import android.hardware.display.DisplayManager
 import android.hardware.input.InputManager
@@ -340,6 +341,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
 
     // Performance overlay
     private lateinit var overlayContainer: LinearLayout
+    private lateinit var overlayRow: LinearLayout
     private lateinit var fpsLine: TextView
     private lateinit var frametimeLine: TextView
     private lateinit var frameTimeGraph: FrameTimeBarView
@@ -367,11 +369,15 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
 
     private fun placeShaderBadge() {
         val topLeft = (mainPrefs.getString("overlay_position", "TOP_LEFT") ?: "TOP_LEFT") == "TOP_LEFT"
-        val below = topLeft && overlayContainer.visibility == View.VISIBLE
+        val shared = topLeft && overlayContainer.visibility == View.VISIBLE
+        /* Beside the overlay, in the same edge margin; under it if it is long. */
+        val beside = shared && overlayContainer.width < root.width / 2
         val lp = shaderBadge.layoutParams as FrameLayout.LayoutParams
-        val top = if (below) 16.dp + overlayContainer.height + 8.dp else 16.dp
-        if (lp.topMargin != top) {
+        val top = if (shared && !beside) overlayContainer.height + 4.dp else 0
+        val left = if (beside) 16.dp + overlayContainer.width + 8.dp else 16.dp
+        if (lp.topMargin != top || lp.leftMargin != left) {
             lp.topMargin = top
+            lp.leftMargin = left
             shaderBadge.layoutParams = lp
         }
     }
@@ -725,8 +731,16 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         ))
 
         // ── Performance overlay (configurable corner + metrics) ───────────────
+        /*
+         * One slim line, flush with the top or bottom edge.  Xbox games keep
+         * their HUD inside a TV-safe margin (Halo's starts 82 px down at
+         * 1080p), so that edge is the one place clear of it in any game.
+         */
         fun overlayLine() = TextView(this).apply {
             textSize = 11f
+            maxLines = 1
+            includeFontPadding = false
+            setPadding(6.dp, 0, 6.dp, 0)
             setTextColor(Color.WHITE)
             visibility = View.GONE
         }
@@ -741,6 +755,16 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(200.dp, 40.dp)
         }
+        overlayRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(fpsLine)
+            addView(cpuLine)
+            addView(gpuLine)
+            addView(frametimeLine)
+            addView(pgraphLine)
+            addView(memoryLine)
+            addView(shadersLine)
+        }
         overlayContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             /* Deliberately NOT themed.  The debug readout is an instrument,
@@ -748,15 +772,12 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
              * text, and the graph's blue/red/yellow carrying meaning rather
              * than brand.  Utilitarian on purpose. */
             background = rectDrawable(Color.argb(160, 20, 20, 20))
-            setPadding(10.dp, 6.dp, 10.dp, 6.dp)
-            addView(fpsLine)
-            addView(cpuLine)
-            addView(gpuLine)
-            addView(frametimeLine)
+            setPadding(4.dp, 3.dp, 4.dp, 3.dp)
+            /* A vertical layout's default is match-parent, which would clip
+             * the line to the graph's width. */
+            addView(overlayRow, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
             addView(frameTimeGraph)
-            addView(pgraphLine)
-            addView(memoryLine)
-            addView(shadersLine)
         }
         root.addView(overlayContainer, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -765,34 +786,39 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
 
         // ── "Compiling shaders" label (top-left) ──────────────────────────────
         /* Shown while the renderer is compiling, so a stutter can be told
-         * apart from a slow scene at a glance.  Same scrim as the MENU pill,
-         * square rather than a pill.  Always on: it only appears when a
+         * apart from a slow scene at a glance.  In the edge margin, like the
+         * overlay.  Same scrim as the MENU pill, square rather than a pill.  Always on: it only appears when a
          * compile has just happened, which a warm cache makes rare. */
         shaderBadge = TextView(this).apply {
             text = "Compiling shaders\u2026"
-            textSize = 13f
+            textSize = 11f
+            includeFontPadding = false
             setTextColor(Color.WHITE)
             background = rectDrawable(overlayScrimColor())
-            setPadding(12.dp, 6.dp, 12.dp, 6.dp)
+            setPadding(10.dp, 3.dp, 10.dp, 3.dp)
             visibility = View.GONE
         }
         root.addView(shaderBadge, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.TOP or Gravity.START,
-        ).apply { topMargin = 16.dp; leftMargin = 16.dp })
-        /* Below the perf overlay when that is in the same corner. */
+        ).apply { leftMargin = 16.dp })
+        /* Beside the perf overlay when that is in the same corner. */
         overlayContainer.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
             v.post { placeShaderBadge() }   /* not mid-layout */
         }
 
         // ── Menu button pill (top-right corner) ───────────────────────────────
+        /* Only without the lower screen, which has the menu itself
+         * (updateMenuButton).  Drawn in the edge margin, clear of game HUDs;
+         * the inset keeps a finger-sized touch area around it. */
         menuBtn = TextView(this).apply {
             text = "MENU"
-            textSize = 13f
+            textSize = 11f
+            includeFontPadding = false
             setTextColor(Color.WHITE)
-            background = pillDrawable(overlayScrimColor())
-            setPadding(12.dp, 6.dp, 12.dp, 6.dp)
+            background = InsetDrawable(pillDrawable(overlayScrimColor()), 16.dp, 2.dp, 0, 24.dp)
+            setPadding(28.dp, 5.dp, 12.dp, 27.dp)
             isClickable = true
             /* Not focusable: the controller drives the game, not this view.
              * Focusable, it took focus whenever the window left touch mode
@@ -800,14 +826,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
              * highlight -- a grey rectangle -- behind the pill.  The menu
              * hotkey and a tap still open it. */
             isFocusable = false
-            /* With the lower screen in use, the menu opens there instead of
-             * over the game. */
-            setOnClickListener {
-                /* Exit lives on the panel only if the player kept it there. */
-                if (bottomScreen != null && QuickAction.EXIT in panelState.quickActions.value)
-                    openPanelQuick()
-                else showMenuPopup(this)
-            }
+            setOnClickListener { showMenuPopup(this) }
         }
         controllerPill = TextView(this).apply {
             text = "Paused \u00b7 controller on the lower screen"
@@ -826,7 +845,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.TOP or Gravity.END
-        ).apply { topMargin = 16.dp; rightMargin = 16.dp })
+        ).apply { rightMargin = 16.dp })
 
         /*
          * Back with nothing open asks before leaving.  Without this the
@@ -2243,6 +2262,14 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
                 Log.w("xemu-android", "dual screen: display ${target.displayId} went away", e)
             }
         }
+        updateMenuButton()
+    }
+
+    /** The MENU pill is for playing without the lower screen: with it, the
+     *  menu is there, on its hotkey, and Back asks about leaving. */
+    private fun updateMenuButton() {
+        menuBtn.visibility = if (bottomScreen != null) View.GONE else View.VISIBLE
+        applyOverlaySettings()
     }
 
     /**
@@ -3048,11 +3075,21 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
             FrameLayout.LayoutParams.WRAP_CONTENT,
             gravity,
         ).apply {
+            /* Flush with the top or bottom edge, and left of the MENU pill
+             * when they share a corner. */
             val margin = 16.dp
-            topMargin    = if (position.startsWith("TOP"))    margin else 0
-            bottomMargin = if (position.startsWith("BOTTOM")) margin else 0
             leftMargin   = if (position.endsWith("LEFT"))     margin else 0
-            rightMargin  = if (position.endsWith("RIGHT"))    margin else 0
+            rightMargin  = when {
+                position == "TOP_RIGHT" && menuBtn.visibility == View.VISIBLE -> 88.dp
+                position.endsWith("RIGHT") -> margin
+                else -> 0
+            }
+        }
+        /* The line stays against the edge; the graph goes on its inner side. */
+        val rowIndex = if (position.startsWith("BOTTOM")) 1 else 0
+        if (overlayContainer.indexOfChild(overlayRow) != rowIndex) {
+            overlayContainer.removeView(overlayRow)
+            overlayContainer.addView(overlayRow, rowIndex)
         }
         overlayContainer.layoutParams = lp
         placeShaderBadge()
