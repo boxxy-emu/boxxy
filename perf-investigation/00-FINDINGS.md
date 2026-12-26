@@ -5896,3 +5896,21 @@ scratchpad hud/hud-shape-anchor-patches.json until they go in the mod.
   0x6e5e3, not the builder, so it is probably still stretched and offset);
   waypoints and other markers placed from 3D points; other HUD layouts
   (vehicles, the sniper scope), text, menus and the pause screen.
+
+**Motion-tracker blips and pulse (2026-12-25, slot 6: enemies on the
+tracker).**  With the HUD patches alone, the tracker's blip-and-pulse layer
+stayed at the 4:3 centre and width: the pulse ring was an ellipse centred
+right of the disc and blips sat outside it.  That layer is one square fan
+drawn by the function ending at 0x6e666 (the #715 quad): corners centre +-
+h, h = 32 or 42 (0x42000000 / 0x42280000 by player count), centre from a
+float2 at 0x68(%esp).  Patch: at 0x6e5c1 (`movl 0x68(%esp),%esi; flds
+4(%esi)`) a jmp into a chain of eleven caves (all after a ret: 0x6eb11,
+0x6eb81, 0x6ed95, 0x6dca5, 0x6da91, 0x6da35, 0x6da13, 0x6f335, 0x6d275,
+0x6d061, 0x70103) copies the centre to 0x18(%esp) with x remapped as the
+HUD anchors ((3x + 320k)/4, via fistp/fild), stores 0.75 h at 0x20(%esp)
+and points esi at the copy; the four x terms (0x6e5d5, 0x6e5fb, 0x6e622,
+0x6e64c) then read 0x28(%esp) (= 0x20 after the sub $8) instead of 0x74.
+The stack slots are the dead argument block of the earlier
+SetVertexShaderConstant call; eax/ecx are dead there.  Result: the pulse
+ring is round and centred on the disc and blips land inside it, as a
+temporary mod and then as the built-in mod (29 patches).
