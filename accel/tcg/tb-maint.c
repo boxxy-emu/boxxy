@@ -45,6 +45,17 @@
 int g_xbox_tb_overlap_test;          /* debug.xemu.tb_overlap=1 enables */
 unsigned long long xemu_tb_skipped_inval;
 
+/*
+ * A store that invalidates the running TB normally abandons it and re-runs the
+ * store.  Guest x87 values cached in host registers (gen_flush_fp()) are not
+ * written back on that path, so the re-run sees stale ones.  Only a store into
+ * the running TB's own bytes needs it; with this set, one that merely shares
+ * the page lets the TB finish.  debug.xemu.smc_self=0 restores the old way.
+ */
+int g_xemu_smc_self = 1;
+unsigned long long xemu_smc_aborts;      /* running TB abandoned */
+unsigned long long xemu_smc_page_only;   /* ...though only the page was shared */
+
 /* List iterators for lists of tagged pointers in TranslationBlock. */
 #define TB_FOR_EACH_TAGGED(head, tb, n, field)                          \
     for (n = (head) & 1, tb = (TranslationBlock *)((head) & ~1);        \
@@ -1219,29 +1230,34 @@ tb_invalidate_phys_page_range__locked(CPUState *cpu,
          * Switchable because upstream xemu presumably dropped it for a
          * reason, and that reason is not recorded here.
          */
-        bool overlaps = true;
+        bool overlaps;
+        tb_page_addr_t tb_start, tb_last;
 
-        if (g_xbox_tb_overlap_test) {
-            tb_page_addr_t tb_start, tb_last;
-
-            /* NOTE: this is subtle as a TB may span two physical pages */
-            tb_start = tb_page_addr0(tb);
-            tb_last = tb_start + tb->size - 1;
-            if (n == 0) {
-                tb_last = MIN(tb_last, tb_start | ~TARGET_PAGE_MASK);
-            } else {
-                tb_start = tb_page_addr1(tb);
-                tb_last = tb_start + (tb_last & ~TARGET_PAGE_MASK);
-            }
-            overlaps = !(tb_last < start || tb_start > last);
-            if (!overlaps) {
-                xemu_tb_skipped_inval++;
-            }
+        /* NOTE: this is subtle as a TB may span two physical pages */
+        tb_start = tb_page_addr0(tb);
+        tb_last = tb_start + tb->size - 1;
+        if (n == 0) {
+            tb_last = MIN(tb_last, tb_start | ~TARGET_PAGE_MASK);
+        } else {
+            tb_start = tb_page_addr1(tb);
+            tb_last = tb_start + (tb_last & ~TARGET_PAGE_MASK);
+        }
+        overlaps = !(tb_last < start || tb_start > last);
+        if (g_xbox_tb_overlap_test && !overlaps) {
+            xemu_tb_skipped_inval++;
         }
 
-        if (overlaps) {
+        if (overlaps || !g_xbox_tb_overlap_test) {
+            bool abandon = false;
+
             if (unlikely(current_tb == tb) &&
                 (tb_cflags(current_tb) & CF_COUNT_MASK) != 1) {
+                if (!overlaps) {
+                    xemu_smc_page_only++;
+                }
+                abandon = overlaps || !g_xemu_smc_self;
+            }
+            if (abandon) {
                 /*
                  * If we are modifying the current TB, we must stop
                  * its execution. We could be more precise by checking
@@ -1249,6 +1265,7 @@ tb_invalidate_phys_page_range__locked(CPUState *cpu,
                  * would require a specialized function to partially
                  * restore the CPU state.
                  */
+                xemu_smc_aborts++;
                 current_tb_modified = true;
                 cpu_restore_state_from_tb(cpu, current_tb, retaddr);
             }

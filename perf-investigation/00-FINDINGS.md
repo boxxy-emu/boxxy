@@ -5978,18 +5978,29 @@ backgrounds and rules still fill the width.  The main menu's HALO logo is
 drawn on such a panel, so it is still stretched.  Checked: main menu, Select
 Profile, Multiplayer, pause menu; in-play HUD unchanged (slots 6 and 8).
 
-**Emulator bug found on the way, NOT fixed: native x87 loses a value when a
-store hits the page its own code is on.**  0x10d64 did `fildl 0x10ffc; fstps
+**Emulator bug found on the way, fixed: native x87 lost a value when a store
+hit the page its own code is on.**  0x10d64 did `fildl 0x10ffc; fstps
 0x10ff4`.  A probe read 80 in the integer and 1.0 in the float; with
-debug.xemu.x87_native=0 it read 80.0.  From the source: such a store makes
-tb_invalidate_phys_page_range__locked drop every TB on the page (the overlap
-test is off by default), including the running one, then cpu_loop_exit_noexc
-re-runs the store.  x87 values live in TCG temps until the block ends
-(gen_flush_fp), so the re-run reads the old ST0 from env.  Any exit in the
-middle of a block (a page fault too) should do the same.  The mod avoids it:
-fstps to the stack, then an integer pop.  A fix would spill the FP registers
-before stores, or on that exit; the cost is unmeasured.  Whether any game
-hits it is unknown.
+debug.xemu.x87_native=0 it read 80.0.  xemu drops QEMU's overlap test (Matt
+Borgerson, 703566ce33, 2021, no reason given), so such a store counted as
+modifying the running TB: it was abandoned (cpu_loop_exit_noexc) and the
+store re-run.  x87 values live in TCG temps until the block ends
+(gen_flush_fp), so the re-run read the old ST0 from env.  Caching them is
+the native x87 optimisation; losing them was not intended.
+
+Fix (tb-maint.c): the page's TBs are all still invalidated, but the running
+one is abandoned only if the store hits its own bytes.  No cost on ordinary
+stores.  debug.xemu.smc_self=0 is the old way; `bench: SMC` counts both.
+- Test mod (fildl 80, fstps beside the code), toggled in one process, twice:
+  old 19.5625, 19.5625; fixed 80.0, 80.0.
+- Speed, slot 5, 400 frames, ABBA in one process after warming up, 4 runs
+  each: vCPU 28.52 ms fixed, 28.48 old (runs span 28.20-28.88).  **No
+  measurable cost or gain.**
+- Who hits it: Halo with the widescreen mod, 2 per frame (the mod's own flag
+  writes); Halo without it (slots 5 and 1), Jade Empire, JSRF, MGS2 and THPS 2x: 0
+  in 150 frames each.  So it is a trap for mods, not a known game bug.
+- Still open: a store into the running block's own bytes, or a page fault in
+  mid-block, loses cached x87 values as before.  Not seen in practice.
 
 **Waypoints and the objective in guest RAM** (for the lower-screen map;
 physical addresses, in the game state block):

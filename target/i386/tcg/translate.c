@@ -501,6 +501,15 @@ void x86_refresh_fpu_mode(void)
     }
 
     {
+        extern int g_xemu_smc_self;
+        char sv[PROP_VALUE_MAX] = { 0 };
+
+        /* On unless disabled; see tb-maint.c.  Nothing to flush. */
+        g_xemu_smc_self = !(__system_property_get("debug.xemu.smc_self", sv) > 0
+                            && (sv[0] == '0' || sv[0] == 'n' || sv[0] == 'f'));
+    }
+
+    {
         extern int g_xemu_dfe;
         char dv[PROP_VALUE_MAX] = { 0 };
         /* Off unless explicitly enabled: unsafe as built, see tcg.c. */
