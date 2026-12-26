@@ -5954,3 +5954,40 @@ Pointed at the Head of the Universe").**  Two separate faults:
 13 patches, 50 in all; slot 8 and slot 6 (saved with earlier versions)
 both load and take them.  Checked at 3x with a right-justified title only;
 left and centred titles, 1x (text may be slightly softer) and 4:3 are not.
+
+**Waypoints (2026-12-26, slot 6: Two Betrayals, "271.1m").**  The marker
+was off horizontally by up to ~53 of 640 (160 px at 1080p), by where it was.
+0xde2d0 draws one: it projects the point with the widened frustum (0x5b880),
+so its x is already right for 16:9, then draws the icon (call at 0xde724) and
+the distance digits (0xe1a60) through the HUD builder, whose screen-third
+remap moved them.  Patch (6 more, 56 in all): the icon's call goes through
+0x10d00, which sets the message flag (no third shift) and keeps ceil(x/4) at
+0x10ffc; the builder adds that to every corner (0xe13f6), so the icon stays
+at x and the digits close up around it by 3/4; both cleared at 0xde8a0.
+Checked against the position computed from the player's aim (object +0x1e0,
+eyes 0.62 up, scale 0.75 / tan 35 = 1.071): within ~2 px at x = 437, 919 and
+1206 of 1920; the game's own edge arrow, off screen, is right too.
+
+**Menus (2026-12-26, slot 6 opens on the pause menu).**  Widgets are a tree
+(roots at 0x2e4000; +0xa/+0xc x,y, +0x2c next, +0x34 child, tag bounds +0x24)
+drawn by 0xd3250; only 0xd3682 and 0xd38a3 draw a root.  Patch (5 more, 61 in
+all): both go through 0x10d64, which sets the flag and an x offset of a
+quarter of the menu's centre (80), so text and icons become 80 + 0.75x;
+panels (0xd19a0) do the same at 0x10dbc, except one spanning all 640, so
+backgrounds and rules still fill the width.  The main menu's HALO logo is
+drawn on such a panel, so it is still stretched.  Checked: main menu, Select
+Profile, Multiplayer, pause menu; in-play HUD unchanged (slots 6 and 8).
+
+**Emulator bug found on the way, NOT fixed: native x87 loses a value when a
+store hits the page its own code is on.**  0x10d64 did `fildl 0x10ffc; fstps
+0x10ff4`.  A probe read 80 in the integer and 1.0 in the float; with
+debug.xemu.x87_native=0 it read 80.0.  From the source: such a store makes
+tb_invalidate_phys_page_range__locked drop every TB on the page (the overlap
+test is off by default), including the running one, then cpu_loop_exit_noexc
+re-runs the store.  x87 values live in TCG temps until the block ends
+(gen_flush_fp), so the re-run reads the old ST0 from env.  Any exit in the
+middle of a block (a page fault too) should do the same.  The mod avoids it:
+fstps to the stack, then an integer pop.  A fix would spill the FP registers
+before stores, or on that exit; the cost is unmeasured.  Whether any game
+hits it is unknown.
+
