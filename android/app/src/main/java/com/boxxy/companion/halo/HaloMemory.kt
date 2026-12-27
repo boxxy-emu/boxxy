@@ -47,6 +47,8 @@ data class HaloSnapshot(
     val fwd: FloatArray?,
     /** In a vehicle that flies.  ([pos], [fwd] and [cluster] are those of any vehicle the player is in.) */
     val flying: Boolean = false,
+    /** How fast the vehicle the player is in moves, world units a second; null on foot. */
+    val speed: Float? = null,
     /** Other things around the player worth showing (see [HaloLive.markers]). */
     val markers: List<HaloMarker> = emptyList(),
     /** The game's own waypoints on screen now: world positions. */
@@ -282,6 +284,11 @@ class HaloLive {
         return b.get(name.length).toInt() == 0 && b.getInt(0x28) == SIGNATURE
     }
 
+    private fun speed(o: ByteBuffer): Float? {
+        val x = o.getFloat(VELOCITY); val y = o.getFloat(VELOCITY + 4); val z = o.getFloat(VELOCITY + 8)
+        return (sqrt(x * x + y * y + z * z) * TICKS).takeIf { it < 1000f }      // false for NaN too
+    }
+
     /** A Banshee, or a dropship (as a passenger), by its tag's name. */
     private fun flies(tag: Long): Boolean {
         if (tag != flierTag) {
@@ -320,7 +327,8 @@ class HaloLive {
         if (pos.any { it.isNaN() || it > 1e5f || it < -1e5f }) return HaloSnapshot(map, section, -1, null, null, objective = goal)
         val cluster = u16(o, 0x4C).let { if (it == 0xFFFF) -1 else it }
         return HaloSnapshot(map, section, cluster, pos, fwd,
-                            vehicle != NONE && flies(u32(o, 0)), markers(pos, vehicle), waypoints(), goal)
+                            vehicle != NONE && flies(u32(o, 0)),
+                            if (vehicle != NONE) speed(o) else null, markers(pos, vehicle), waypoints(), goal)
     }
 
     companion object {
@@ -334,6 +342,9 @@ class HaloLive {
         /** In an object: the handle of a weapon's owner, and of the object this
          *  one is attached to; NONE if there is none. */
         private const val OWNER = 0x74
+        /** In an object: its velocity, world units a game tick, and the ticks in a second. */
+        private const val VELOCITY = 0x18
+        private const val TICKS = 30f
         private const val ATTACHED = 0xCC
         private const val NONE = 0xFFFFFFFFL
         private val FLIERS = listOf("banshee", "pelican", "dropship")

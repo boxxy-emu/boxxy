@@ -160,13 +160,30 @@ class HaloFloors(private val sec: HaloSection) {
         return below?.let { c to it }
     }
 
-    /** The height of the highest surface under [pos], or null. */
+    /**
+     * The height of whatever is straight below [pos], or null.  From the faces
+     * themselves, not the grid, which only has floors one can walk on: over a
+     * steep slope that had no height, or that of a floor beneath it.
+     */
     fun under(pos: FloatArray): Float? {
-        val i = ((pos[0] - x0) / cell + 0.5f).toInt(); val j = ((pos[1] - y0) / cell + 0.5f).toInt()
-        if (z.isEmpty() || i !in 0 until w || j !in 0 until h) return null
+        val v = sec.verts; val x = pos[0]; val y = pos[1]
         var best: Float? = null
-        for (k in first[j * w + i] until first[j * w + i + 1])
-            if (z[k] < pos[2] + STEP && (best == null || z[k] > best)) best = z[k]
+        for (t in 0 until sec.tris) {
+            if (sec.triUp[t] <= 0 || sec.triMat[t] == HaloSection.INVISIBLE) continue
+            val a = sec.tri[3 * t] * 3; val b = sec.tri[3 * t + 1] * 3; val c = sec.tri[3 * t + 2] * 3
+            val ax = v[a]; val bx = v[b]; val cx = v[c]
+            if (x < min(ax, min(bx, cx)) || x > max(ax, max(bx, cx))) continue
+            val ay = v[a + 1]; val by = v[b + 1]; val cy = v[c + 1]
+            if (y < min(ay, min(by, cy)) || y > max(ay, max(by, cy))) continue
+            val area = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
+            if (abs(area) < 1e-6f) continue
+            val l = ((by - cy) * (x - cx) + (cx - bx) * (y - cy)) / area
+            val m = ((cy - ay) * (x - cx) + (ax - cx) * (y - cy)) / area
+            val n = 1f - l - m
+            if (l < -EDGE || m < -EDGE || n < -EDGE) continue
+            val z = l * v[a + 2] + m * v[b + 2] + n * v[c + 2]
+            if (z < pos[2] + STEP && (best == null || z > best)) best = z
+        }
         return best
     }
 
@@ -219,6 +236,8 @@ class HaloFloors(private val sec: HaloSection) {
         /** Face normal z x100 from which a surface counts as floor (about 50 degrees:
          *  a little over what can be walked, but not the skirting along a wall). */
         const val WALKABLE = 64
+        /** So that a point on the seam of two faces is on one of them. */
+        private const val EDGE = 1e-3f
         /** Floors this close in height, from one column to the next, are connected. */
         const val STEP = 0.7f
         const val JUMP = HaloGround.JUMP
