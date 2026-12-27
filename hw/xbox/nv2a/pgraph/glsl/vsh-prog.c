@@ -688,8 +688,13 @@ static const char* vsh_header =
     "  if (isinf(r) || isnan(r) || r == 0.0) {\n"
     "    return r;\n"
     "  }\n"
-    "  precise float res = fma(abs(r), abs(src), -1.0);\n"
-    "  if (res > 0.0) {\n"
+    // r is too high if r * src > 1.  A float fma cannot tell on GPUs that do
+    // not fuse it (Adreno rounds the product to exactly 1), so multiply the
+    // significands: the product is a power of two (0 in the low 32 bits) plus
+    // the error, whose sign is then that of the low word.
+    "  uint m = ((floatBitsToUint(r) & 0x7FFFFFu) | 0x800000u) *\n"
+    "           ((floatBitsToUint(src) & 0x7FFFFFu) | 0x800000u);\n"
+    "  if (int(m) > 0) {\n"
     "    return uintBitsToFloat(floatBitsToUint(r) - 1u);\n"
     "  }\n"
     "  return r;\n"
