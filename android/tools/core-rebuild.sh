@@ -64,5 +64,7 @@ $B/llvm-ar rcs build/libqemu-i386-softmmu.a build/libqemu-i386-softmmu.a.p/*.o
 echo "libqemu-i386-softmmu.a members: $($B/llvm-ar t build/libqemu-i386-softmmu.a | wc -l)"
 
 find android/app/build -iname libxemu.so -delete
-(cd android && ./gradlew assembleDebug -q 2>&1 | grep -vE '^w:|warning' | tail -5)
-ls -la android/app/build/outputs/apk/debug/app-debug.apk
+# Release: signed with the key of the installed app (a debug build would need
+# an uninstall, which deletes the user's saves).
+(cd android && ./gradlew assembleRelease -q 2>&1 | grep -vE '^w:|warning' | tail -5)
+ls -la android/app/build/outputs/apk/release/app-release.apk
