@@ -1432,6 +1432,7 @@ static bool create_pipeline(PGRAPHState *pg)
     VkBool32 logic_op_enable = VK_FALSE;
     VkLogicOp logic_op = VK_LOGIC_OP_COPY;
     if (r->color_binding &&
+        r->enabled_physical_device_features.logicOp == VK_TRUE &&
         (pgraph_reg_r(pg, NV_PGRAPH_BLEND) & NV_PGRAPH_BLEND_LOGICOP_ENABLE)) {
         uint32_t nv_logic_op = GET_MASK(pgraph_reg_r(pg, NV_PGRAPH_BLEND),
                                         NV_PGRAPH_BLEND_LOGICOP);

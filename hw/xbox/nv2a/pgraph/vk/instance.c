@@ -645,7 +645,7 @@ static bool create_logical_device(PGRAPHState *pg, Error **errp)
         F(depthClamp, true),
         F(fillModeNonSolid, true),
         F(geometryShader, true),
-        F(logicOp, true),
+        F(logicOp, false), /* absent on some mobile GPUs: drawn without */
         F(occlusionQueryPrecise, true),
         F(samplerAnisotropy, false),
         F(shaderClipDistance, true),

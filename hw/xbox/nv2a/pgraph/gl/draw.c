@@ -235,6 +235,8 @@ void pgraph_gl_draw_begin(NV2AState *d)
         glDisable(GL_BLEND);
     }
 
+#if !defined(__ANDROID__) && !defined(ANDROID)
+    /* GLES has no logic ops; glLogicOp would abort in libepoxy. */
     if (pgraph_reg_r(pg, NV_PGRAPH_BLEND) & NV_PGRAPH_BLEND_LOGICOP_ENABLE) {
         uint32_t logic_op = GET_MASK(pgraph_reg_r(pg, NV_PGRAPH_BLEND),
                                      NV_PGRAPH_BLEND_LOGICOP);
@@ -244,6 +246,7 @@ void pgraph_gl_draw_begin(NV2AState *d)
     } else {
         glDisable(GL_COLOR_LOGIC_OP);
     }
+#endif
 
     /* Face culling */
     if (pgraph_reg_r(pg, NV_PGRAPH_SETUPRASTER)
