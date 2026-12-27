@@ -195,6 +195,8 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
     private var dualScreenSuspended = false
     /** Pause state to restore when the controller goes back to the game. */
     private var pausedBeforePanel = false
+    /** The current touch on the panel is what paused the game. */
+    private var pausedByTap = false
     private var panelHatX = 0f
     private var panelHatY = 0f
     private val displayManager by lazy { getSystemService(DisplayManager::class.java) }
@@ -420,6 +422,19 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         root.addView(cover, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         prepareCover = cover
+    }
+
+    /** Messages sit at the top right, under the MENU pill or the overlay when one is there. */
+    private fun placeMessage() {
+        val overlay = overlayContainer.visibility == View.VISIBLE &&
+            mainPrefs.getString("overlay_position", "TOP_LEFT") == "TOP_RIGHT"
+        val top = when {
+            menuBtn.visibility == View.VISIBLE -> 64.dp
+            overlay -> maxOf(16.dp, overlayContainer.height + 8.dp)
+            else -> 16.dp
+        }
+        val lp = messageView.layoutParams as FrameLayout.LayoutParams
+        if (lp.topMargin != top) { lp.topMargin = top; messageView.layoutParams = lp }
     }
 
     private fun placeShaderBadge() {
@@ -860,7 +875,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         ).apply { leftMargin = 16.dp })
         /* Beside the perf overlay when that is in the same corner. */
         overlayContainer.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
-            v.post { placeShaderBadge() }   /* not mid-layout */
+            v.post { placeShaderBadge(); placeMessage() }   /* not mid-layout */
         }
 
         // ── Menu button pill (top-right corner) ───────────────────────────────
@@ -925,7 +940,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
 
         // ── Transient message surface (replaces Toast) ────────────────────────
         /*
-         * Its own small ComposeView under the MENU pill rather than an entry in
+         * Its own small ComposeView at the top right rather than an entry in
          * showOverlay(): those cover the screen to catch outside taps, which a
          * message must not do — the game has to stay playable while one is up.
          * Kept GONE when idle so it cannot intercept a touch even by accident.
@@ -946,7 +961,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.TOP or Gravity.END,
-        ).apply { topMargin = 64.dp; rightMargin = 16.dp })
+        ).apply { topMargin = 64.dp; rightMargin = 16.dp })     // see placeMessage
 
         // ── SurfaceView callback — starts emulation once surface is ready ─────
         surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
@@ -2282,7 +2297,13 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
     }
 
     private fun toggleUserPause() {
-        setUserPaused(!userPaused)
+        /* Resuming means playing: the controller goes back to the game. */
+        if (userPaused && panelState.controllerHere.value) {
+            pausedBeforePanel = false
+            setPanelController(false)
+        } else {
+            setUserPaused(!userPaused)
+        }
         showMessage(if (userPaused) "Paused" else "Resumed")
     }
 
@@ -2342,6 +2363,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
      *  menu is there, on its hotkey, and Back asks about leaving. */
     private fun updateMenuButton() {
         menuBtn.visibility = if (bottomScreen != null) View.GONE else View.VISIBLE
+        placeMessage()
         applyOverlaySettings()
     }
 
@@ -2698,7 +2720,9 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
 
         override fun onQuickAction(action: QuickAction) {
             when (action) {
-                QuickAction.PAUSE          -> toggleUserPause()
+                /* The tap itself paused the game (onPanelTapped): that is
+                 * what the tile said it would do, so do not undo it. */
+                QuickAction.PAUSE          -> if (pausedByTap) showMessage("Paused") else toggleUserPause()
                 QuickAction.QUICK_SAVE     -> executeQuickSave()
                 QuickAction.QUICK_LOAD     -> executeQuickLoad()
                 QuickAction.QUICK_SLOT     -> changeQuickSaveSlot(+1)
@@ -2726,6 +2750,8 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         override fun onEditQuick(editing: Boolean) {
             panelHandler.removeCallbacks(editIdleRunnable)
             if (editing) {
+                /* Entered by holding a tile, before the touch counts as a tap. */
+                if (hasPhysicalGamepad()) setPanelController(true)
                 refreshPanelMenuLabels()
                 panelHandler.postDelayed(editIdleRunnable, EDIT_IDLE_MS)
             }
@@ -2775,14 +2801,22 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
 
         override fun onPanelTouched(): Boolean {
             panelState.touchMode.value = true
+            pausedByTap = false
             /* Only a black panel eats the waking touch: a dimmed one still
              * shows its tiles, and a tap on one should press it. */
             val wasAsleep = panelState.sleep.value == BottomPanelState.Sleep.BLANK
-            /* Touching the companion (turning the map) leaves the controller on the game. */
-            if (!panelState.controllerHere.value && hasPhysicalGamepad() &&
-                panelState.screen.value != BottomPanelState.Screen.COMPANION) setPanelController(true)
             notePanelActivity()
             return wasAsleep
+        }
+
+        override fun onPanelTapped() {
+            /* Touching the companion (turning the map) leaves the controller on the game. */
+            if (hasPhysicalGamepad() &&
+                panelState.screen.value != BottomPanelState.Screen.COMPANION) {
+                val wasPaused = userPaused
+                setPanelController(true)
+                pausedByTap = userPaused && !wasPaused
+            }
         }
 
         override fun onConfirmExit(exit: Boolean) {
