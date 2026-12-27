@@ -6203,5 +6203,24 @@ Slot 7 runs, Turnip: old 35.3 34.6 34.9, new 35.5 35.2 35.6. The NV2A thread
 does less; the GPU does more. Slot 6 is the clear case (+8%, no overlap), and
 batch 1 as kept already showed it: 189-191 MHz-busy as the batch 2 baseline,
 against 170 with the report flush. So the batch 1 table above, measured with
-the flush, does not describe what was kept. Suspect, not isolated: queries
-inside the render pass (2ec8a5f240) without the flush.
+the flush, does not describe what was kept. Isolated next.
+
+**It is the queries inside the render pass (2ec8a5f240), on Turnip, in slot 6.**
+Main, the branch, and the branch without that commit; 3 runs each, interleaved:
+
+| | main | branch | branch without it |
+|---|---|---|---|
+| Turnip slot 6, GPU MHz-busy | 180 | 194 | 182 |
+| Turnip slot 6, fence wait ms | 10.2 | 11.1 | 10.3 |
+| Turnip slot 7, GPU MHz-busy | 310 | 316 | 309 (2 runs) |
+| Turnip slot 7, NV2A thread ms | 10.21 | 9.85 | 9.94 (2 runs) |
+| Turnip slot 7, mean frame ms | 35.4 | 35.1 | 35.6 (2 runs) |
+| stock slot 7, GPU MHz-busy | - | 324 | 321 |
+| stock slot 7, NV2A thread ms | - | 12.53 | 12.87 |
+| stock slot 6, GPU MHz-busy | - | 224 | 225 |
+
+One slot 7 run was dropped: the fight had gone differently (6.5 ms NV2A). The
+slot 7 frame-time loss in the table above did not repeat, so it was noise. The
+stock driver's GPU rise against main is not from this commit. Why Turnip works
+harder on slot 6 is not known (a guess: it picks tiled or direct rendering per
+pass, and the merged passes land on the other side).
