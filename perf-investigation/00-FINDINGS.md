@@ -6165,3 +6165,25 @@ Not measured what that costs.
 Speed: slot 7 mean ms, before 36.1 35.7 36.3, after 36.3 36.6 36.5 35.2; slots
 5, 6 and 1 unchanged. Pictures match; OpenGL and the stock driver work. No game
 that the rounding visibly fixes was tested.
+
+**PGO redone after the three batches.** Two faults found in the tooling:
+
+- `pgo-collect.sh` merged every 10 s dump of a session, but dumps are appended
+  and hold running totals, so counts were summed once per dump (31 times for
+  Halo) and the start of each session weighed most. It now keeps the last
+  complete dump. All earlier profiles had this.
+- It installed the debug APK (other signing key than the installed app: refused,
+  or an uninstall that deletes the saves) and tapped library positions that no
+  longer exist. It now uses the release APK and `autolaunch`.
+
+Old profile (Oct 29) against new on the same source, order o n n o o n:
+
+| | NV2A thread ms old -> new | vCPU ms | mean frame ms |
+|---|---|---|---|
+| slot 7 | 10.16 -> 10.05 | 27.9 -> 27.9 | 35.8 -> 35.3 |
+| slot 5 | 10.43 -> 10.22 | 26.4 -> 26.5 | 33.6 -> 33.6 |
+| slot 6 | 4.08 -> 4.02 | 9.8 -> 9.8 | 33.5 -> 33.5 |
+| Jade Empire slot 1 (2 runs each) | 5.17 -> 5.16 | 5.48 -> 5.53 | 17.5 -> 17.7 |
+
+NV2A thread 1-2% better in Halo, the same sign in all three slots; the rest is
+within the noise.
