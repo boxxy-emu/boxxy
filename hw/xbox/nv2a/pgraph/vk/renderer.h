@@ -148,11 +148,14 @@ typedef struct SurfaceBinding {
     VmaAllocation allocation_scratch;
 
     bool initialized;
+    bool color_rendered;    /* a colour draw or clear has landed since the
+                             * surface was created from guest memory */
 } SurfaceBinding;
 
 typedef struct ShaderModuleInfo {
     int refcnt;
     bool pending;           /* compiling in the background (draw.c) */
+    struct CompileJob *job; /* its job while pending */
     char *glsl;
     GByteArray *spirv;
     VkShaderModule module;

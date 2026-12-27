@@ -1066,10 +1066,45 @@ void pgraph_vk_queue_module_compile(PGRAPHVkState *r, ShaderModuleInfo *info,
     pgraph_vk_ref_shader_module(info);
     j->stage = stage;
     j->glsl = g_strdup(info->glsl);
+    info->job = j;
     queue_compile_job(r, j);
 }
 
 static void pipeline_compiled_async(PGRAPHVkState *r, int64_t us);
+
+static void install_compile_job(PGRAPHVkState *r, CompileJob *j)
+{
+    if (!j->is_pipeline) {
+        pgraph_vk_finish_module(j->module_info, j->spirv, j->module);
+        pgraph_vk_unref_shader_module(r, j->module_info);
+        g_free(j->glsl);
+    } else {
+        bool live = j->snode && j->snode->pending_job == j;
+        if (live && j->result == VK_SUCCESS) {
+            j->snode->pipeline = j->pipeline;
+            j->snode->layout = j->create.info.layout;
+            j->snode->render_pass = j->create.info.renderPass;
+            j->snode->pending_job = NULL;
+            pipeline_compiled_async(r, j->us);
+        } else {
+            if (j->result == VK_SUCCESS) {
+                vkDestroyPipeline(r->device, j->pipeline, NULL);
+            } else {
+                fprintf(stderr, "vk: background pipeline compile failed "
+                                "(%d)\\n", j->result);
+            }
+            vkDestroyPipelineLayout(r->device, j->create.info.layout, NULL);
+            if (live) {
+                /* Failed: forget it; the next draw tries again inline. */
+                j->snode->pending_job = NULL;
+            }
+        }
+        for (int i = 0; i < j->num_stage_modules; i++) {
+            pgraph_vk_unref_shader_module(r, j->stage_modules[i]);
+        }
+    }
+    g_free(j);
+}
 
 /* pfifo thread: install whatever has finished.  Cheap when nothing has. */
 void pgraph_vk_drain_compile_jobs(PGRAPHVkState *r)
@@ -1079,37 +1114,29 @@ void pgraph_vk_drain_compile_jobs(PGRAPHVkState *r)
     }
     CompileJob *j;
     while ((j = g_async_queue_try_pop(r->compile_done))) {
-        if (!j->is_pipeline) {
-            pgraph_vk_finish_module(j->module_info, j->spirv, j->module);
-            pgraph_vk_unref_shader_module(r, j->module_info);
-            g_free(j->glsl);
-        } else {
-            bool live = j->snode && j->snode->pending_job == j;
-            if (live && j->result == VK_SUCCESS) {
-                j->snode->pipeline = j->pipeline;
-                j->snode->layout = j->create.info.layout;
-                j->snode->render_pass = j->create.info.renderPass;
-                j->snode->pending_job = NULL;
-                pipeline_compiled_async(r, j->us);
-            } else {
-                if (j->result == VK_SUCCESS) {
-                    vkDestroyPipeline(r->device, j->pipeline, NULL);
-                } else {
-                    fprintf(stderr, "vk: background pipeline compile failed "
-                                    "(%d)\\n", j->result);
-                }
-                vkDestroyPipelineLayout(r->device, j->create.info.layout, NULL);
-                if (live) {
-                    /* Failed: forget it; the next draw tries again inline. */
-                    j->snode->pending_job = NULL;
-                }
-            }
-            for (int i = 0; i < j->num_stage_modules; i++) {
-                pgraph_vk_unref_shader_module(r, j->stage_modules[i]);
-            }
-        }
-        g_free(j);
+        install_compile_job(r, j);
     }
+}
+
+/*
+ * Block until one of the jobs the current draw needs has finished, putting
+ * them ahead of the others in the queue.  Only called while the draw's
+ * shaders or pipeline are pending, so a job is always outstanding.
+ */
+static void wait_for_draw_compile(PGRAPHVkState *r, PipelineBinding *pipeline)
+{
+    ShaderBinding *b = r->shader_binding;
+    ShaderModuleInfo *mods[] = { b->vsh.module_info, b->geom.module_info,
+                                 b->psh.module_info };
+    for (int i = 0; i < ARRAY_SIZE(mods); i++) {
+        if (mods[i] && mods[i]->pending) {
+            g_thread_pool_move_to_front(r->compile_pool, mods[i]->job);
+        }
+    }
+    if (pipeline && pipeline->pending_job) {
+        g_thread_pool_move_to_front(r->compile_pool, pipeline->pending_job);
+    }
+    install_compile_job(r, g_async_queue_pop(r->compile_done));
 }
 
 /* Renderer teardown: let running and queued jobs finish, then install or
@@ -1195,9 +1222,12 @@ static void pipe_diff_note(PGRAPHVkState *r, const PipelineKey *key)
     }
 }
 
-/* Returns false when the draw must be skipped: its shaders or pipeline are
- * still compiling in the background (g_vk_async_compile). */
-static bool create_pipeline(PGRAPHState *pg)
+/*
+ * Returns false when the draw must be skipped: its shaders or pipeline are
+ * still compiling in the background (g_vk_async_compile).  With wait, blocks
+ * until they are ready instead and always returns true.
+ */
+static bool create_pipeline(PGRAPHState *pg, bool wait)
 {
     NV2A_VK_DGROUP_BEGIN("Creating pipeline");
 
@@ -1209,9 +1239,19 @@ static bool create_pipeline(PGRAPHState *pg)
     pgraph_vk_bind_shaders(pg);
 
     if (!pgraph_vk_shader_binding_ready(r->shader_binding)) {
-        r->pipeline_binding = NULL;   /* forces a full lookup next draw */
-        NV2A_VK_DGROUP_END();
-        return false;
+        if (!wait) {
+            r->pipeline_binding = NULL;   /* forces a full lookup next draw */
+            NV2A_VK_DGROUP_END();
+            return false;
+        }
+        do {
+            wait_for_draw_compile(r, NULL);
+        } while (!pgraph_vk_shader_binding_ready(r->shader_binding));
+        /* Sets the uniforms, which the first bind had to leave out.  It sees
+         * the same state, so keep the change the first bind found. */
+        pgraph_vk_bind_shaders(pg);
+        r->shader_bindings_changed = true;
+        r->uniforms_changed = true;
     }
 
     // FIXME: If nothing was dirty, don't even try creating the key or hashing.
@@ -1233,6 +1273,9 @@ static bool create_pipeline(PGRAPHState *pg)
 
     LruNode *node = lru_lookup(&r->pipeline_cache, hash, &key);
     PipelineBinding *snode = container_of(node, PipelineBinding, node);
+    while (wait && snode->pending_job) {
+        wait_for_draw_compile(r, snode);
+    }
     if (snode->pipeline != VK_NULL_HANDLE) {
         NV2A_VK_DPRINTF("Cache hit");
         r->pipeline_binding_changed = r->pipeline_binding != snode;
@@ -1541,7 +1584,7 @@ static bool create_pipeline(PGRAPHState *pg)
     };
     VkPipeline pipeline;
     int64_t create_start_us = g_get_monotonic_time();
-    if (g_vk_async_compile && r->pipeline_cache_control_enabled) {
+    if (!wait && g_vk_async_compile && r->pipeline_cache_control_enabled) {
         /* Cached by the driver: created now.  Otherwise compile it in the
          * background and skip the draws that need it until it is ready. */
         pipeline_create_info.flags |=
@@ -1969,8 +2012,18 @@ static bool begin_pre_draw(PGRAPHState *pg)
 
     if (pg->clearing) {
         create_clear_pipeline(pg);
-    } else if (!create_pipeline(pg)) {
-        return false;
+    } else {
+        /*
+         * A surface starts with whatever guest memory held, which the first
+         * draw normally covers.  Skipping that draw leaves the leftovers on
+         * show (Jade Empire: a green screen with pink bars), so it waits for
+         * its shaders; only draws on top of a rendered image are skipped.
+         */
+        bool wait = r->color_binding && !r->color_binding->color_rendered &&
+                    pgraph_color_write_enabled(pg);
+        if (!create_pipeline(pg, wait)) {
+            return false;
+        }
     }
 
     bool render_pass_dirty = r->pipeline_binding->render_pass != r->render_pass;
@@ -2148,6 +2201,12 @@ static void begin_draw(PGRAPHState *pg)
 
         bind_descriptor_sets(pg);
         push_vertex_attr_values(pg);
+    }
+
+    if (r->color_binding &&
+        (pg->clearing ? (r->clear_parameter & NV097_CLEAR_SURFACE_COLOR) != 0
+                      : pgraph_color_write_enabled(pg))) {
+        r->color_binding->color_rendered = true;
     }
 
     r->in_draw = true;
