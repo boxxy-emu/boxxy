@@ -153,7 +153,10 @@ class HaloCompanion(private val context: Context) : GameCompanion {
                         var groundChanged = false
                         if (pos != null) {
                             val t2 = System.nanoTime()
-                            val g = floors?.update(pos, System.currentTimeMillis())
+                            /* In flight there is no one ground to follow: over bridges and
+                             * ledges it kept changing.  The map is cut at the flyer's height. */
+                            val g = if (snap.flying) null else floors?.update(pos, System.currentTimeMillis())
+                            model.under = if (snap.flying) floors?.under(pos) else null
                             if (g !== model.ground) {
                                 model.ground = g
                                 Log.i(TAG, "ground from ${pos.joinToString { "%.1f".format(it) }}: " +
@@ -171,7 +174,8 @@ class HaloCompanion(private val context: Context) : GameCompanion {
                             // Out in a huge outdoor area: the ground around the player, as they move.
                             if (c in 0 until sec.clusters && sec.roomDiagonal(c) >= BIG_ROOM &&
                                 (r.lastSight == null || dist(r.lastSight!!, pos) > 1.5f)) {
-                                revealSight(sec, r, pos); r.lastSight = pos.copyOf(); rebuild = true; r.dirty = true
+                                r.lastSight = pos.copyOf()
+                                if (revealSight(sec, r, pos, snap.flying)) { rebuild = true; r.dirty = true }
                             }
                         }
                         if (rebuild) {
@@ -191,11 +195,11 @@ class HaloCompanion(private val context: Context) : GameCompanion {
                                 while (trail.size > 2 && length > TRAIL_LENGTH) {
                                     length -= dist(trail[0], trail[1]); trail.removeFirst()
                                 }
-                                model.trail = trailPoints(trail, pos)
+                                model.trail = trailPoints(trail)
                             }
                         }
                         val moved = pos != null && (lastPos == null || dist(lastPos, pos) > 0.01f)
-                        model.pos = pos; model.fwd = snap.fwd
+                        model.pos = pos; model.fwd = snap.fwd; model.flying = snap.flying
                         val markersChanged = model.markers != snap.markers
                         val counts = snap.markers.groupingBy { it.kind }.eachCount()
                         if (counts != lastMarkerCounts) {
@@ -238,12 +242,35 @@ class HaloCompanion(private val context: Context) : GameCompanion {
         for (t in 0 until sec.tris) if (sec.anyRoom(sec.triCl[t]) { it == c }) for (k in 0..2) r.seen[sec.tri[3*t+k]] = true
     }
 
-    private fun revealSight(sec: HaloSection, r: Reveal, p: FloatArray) {
+    /** The ground around [p]; whether any of it is new.  [flying]: all the way down (and up),
+     *  but only what is outdoors, not the caves underneath. */
+    private fun revealSight(sec: HaloSection, r: Reveal, p: FloatArray, flying: Boolean): Boolean {
         val v = sec.verts
+        val out = if (flying) outdoorVerts(sec) else null
+        var new = false
         for (i in 0 until v.size / 3) {
-            val dx = v[3*i] - p[0]; val dy = v[3*i+1] - p[1]; val dz = v[3*i+2] - p[2]
-            if (dx*dx + dy*dy + dz*dz * 4 <= SIGHT * SIGHT) r.seen[i] = true    // height counts double
+            if (r.seen[i]) continue
+            val dx = v[3*i] - p[0]; val dy = v[3*i+1] - p[1]
+            if (dx*dx + dy*dy > SIGHT * SIGHT) continue
+            if (out != null) { if (!out[i]) continue }
+            else { val dz = v[3*i+2] - p[2]; if (dx*dx + dy*dy + dz*dz * 4 > SIGHT * SIGHT) continue }   // height counts double
+            r.seen[i] = true; new = true
         }
+        return new
+    }
+
+    private var outdoorOf: HaloSection? = null
+    private var outdoor = BooleanArray(0)
+
+    /** The corners of faces in the section's huge rooms. */
+    private fun outdoorVerts(sec: HaloSection): BooleanArray {
+        if (outdoorOf !== sec) {
+            val big = BooleanArray(sec.clusters) { !sec.boundary[it] && sec.roomDiagonal(it) >= BIG_ROOM }
+            val on = BooleanArray(sec.verts.size / 3)
+            for (t in 0 until sec.tris) if (sec.anyRoom(sec.triCl[t]) { big[it] }) for (k in 0..2) on[sec.tri[3*t+k]] = true
+            outdoor = on; outdoorOf = sec
+        }
+        return outdoor
     }
 
     /** The edges and faces of what has been revealed; the Mac viewer's rebuild(). */
@@ -392,12 +419,12 @@ class HaloCompanion(private val context: Context) : GameCompanion {
 
         /** x, y, z, opacity per point, oldest first, ending at the player; the
          *  opacity rises from 0 at the far end, slowly at first. */
-        fun trailPoints(trail: List<FloatArray>, now: FloatArray): FloatArray {
-            val n = trail.size + 1
+        fun trailPoints(trail: List<FloatArray>): FloatArray {
+            val n = trail.size
             val out = FloatArray(n * 4)
             for (i in 0 until n) {
-                val p = if (i < trail.size) trail[i] else now
-                val t = i / (n - 1).toFloat()
+                val p = trail[i]
+                val t = if (n > 1) i / (n - 1).toFloat() else 1f
                 out[i * 4] = p[0]; out[i * 4 + 1] = p[1]; out[i * 4 + 2] = p[2] + 0.05f
                 out[i * 4 + 3] = t * t
             }

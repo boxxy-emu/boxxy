@@ -93,6 +93,7 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
     private inner class MapRenderer : Renderer {
         private var prog = 0; private var uMvp = 0; private var uColor = 0; private var uCut = 0; private var uEdge = 0
         private var uFollow = 0; private var uGrid = 0; private var uBlend = 0; private var uLevel = 0
+        private var uAbove = 0; private var uLow = 0
         /* The ground the cut follows: the one shown and the one before it, blended when it changes. */
         private val groundTex = IntArray(2); private var shownGround: HaloGround? = null
         private var groundAt = 0L; private var hasOldGround = false
@@ -107,6 +108,8 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
         private var aspect = 1f
         private val target = FloatArray(3)
         private var hasTarget = false
+        /** 0 on foot to 1 in flight, gliding. */
+        private var flight = 0f
 
         override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
             prog = program(
@@ -118,7 +121,7 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
                 // (the ground grid, [HaloGround]; uFollow 0: above the height uCut), so walls
                 // never stand between the camera and the floor; where a wall is sliced, a bright
                 // line (uEdge), which reads as a floor plan; levels well below, dimmer.
-                "#version 300 es\nprecision highp float; uniform vec4 uColor; uniform float uCut, uEdge, uFollow, uBlend, uLevel;\n" +
+                "#version 300 es\nprecision highp float; uniform vec4 uColor; uniform float uCut, uEdge, uFollow, uBlend, uLevel, uAbove; uniform vec2 uLow;\n" +
                 "uniform highp sampler2D uGround, uOldGround; uniform vec3 uGrid;\n" +
                 "in float vZ; in float vA; in vec2 vXY; out vec4 o;\n" +
                 "float ground(highp sampler2D s) {\n" +       // by hand: float textures don't filter
@@ -135,9 +138,13 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
                 "    if (uBlend < 1.0) g = mix(ground(uOldGround), g, uBlend);\n" +
                 "    cut = max(cut, g + $CUT_ABOVE);\n" +
                 "  }\n" +
+                "  if (uAbove > 0.0) {\n" +                      // only what the cut took away, fading out upwards
+                "    if (vZ <= cut || vZ > cut + uAbove) discard;\n" +
+                "    o = vec4(uColor.rgb, uColor.a * (1.0 - (vZ - cut) / uAbove)); return;\n" +
+                "  }\n" +
                 "  if (vZ > cut) discard;\n" +
                 "  float low = min(cut, uLevel);\n" +              // under a higher storey is not "far below"
-                "  float a = uColor.a * mix(0.3, 1.0, smoothstep(low - $LOW_FADE, low - $LOW_FULL, vZ));\n" +
+                "  float a = uColor.a * mix(0.3, 1.0, smoothstep(low - uLow.y, low - uLow.x, vZ));\n" +
                 "  vec3 c = uColor.rgb;\n" +
                 "  if (uEdge > 0.0 && cut - vZ < fwidth(vZ) * 1.6) { c = vec3(0.31, 0.85, 1.0); a = uEdge; }\n" +
                 "  o = vec4(c, a * vA);\n" +
@@ -146,6 +153,7 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
             uCut = glGetUniformLocation(prog, "uCut"); uEdge = glGetUniformLocation(prog, "uEdge")
             uFollow = glGetUniformLocation(prog, "uFollow"); uBlend = glGetUniformLocation(prog, "uBlend")
             uGrid = glGetUniformLocation(prog, "uGrid"); uLevel = glGetUniformLocation(prog, "uLevel")
+            uAbove = glGetUniformLocation(prog, "uAbove"); uLow = glGetUniformLocation(prog, "uLow")
             glUseProgram(prog)
             glUniform1i(glGetUniformLocation(prog, "uGround"), 0)
             glUniform1i(glGetUniformLocation(prog, "uOldGround"), 1)
@@ -171,6 +179,8 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
             p(0f, 0f); for (i in 0..16) { val a = i / 16f * 6.2832f; p(cos(a), sin(a)) }
             p(0f, 0f); p(1.2f, 0f); p(0f, 1.2f); p(-1.2f, 0f); p(0f, -1.2f); p(1.2f, 0f)
             p(0f, 0f); p(0.8f, 0.8f); p(-0.8f, 0.8f); p(-0.8f, -0.8f); p(0.8f, -0.8f); p(0.8f, 0.8f)
+            // From 77: a line straight up, 1 high.
+            p(0f, 0f); m += 0f; m += 0f; m += 1f
             glBindBuffer(GL_ARRAY_BUFFER, markerVbo)
             glBufferData(GL_ARRAY_BUFFER, m.size * 4, floats(m.toFloatArray()), GL_STATIC_DRAW)
             uploaded = null; shownScene = null
@@ -205,15 +215,19 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
             val ground = model.ground
             if (pos != null) {
                 // At the height of the floor, not the feet, so jumping does not bob the view.
-                val at = floatArrayOf(pos[0], pos[1], ground?.view(pos) ?: pos[2])
+                val at = floatArrayOf(pos[0], pos[1],
+                    ground?.view(pos) ?: pos[2])
                 if (!hasTarget) { at.copyInto(target); hasTarget = true }
                 for (k in 0..2) {
                     val d = at[k] - target[k]
                     if (abs(d) > 0.01f) { target[k] += d * 0.18f; moving = true } else target[k] = at[k]
                 }
             }
-            val dist = model.distance
-            val yaw = Math.toRadians(model.yaw.toDouble()); val pitch = Math.toRadians(model.pitch.toDouble())
+            val to = if (model.flying) 1f else 0f
+            if (abs(to - flight) > 0.005f) { flight += (to - flight) * 0.08f; moving = true } else flight = to
+            val dist = model.distance * (1f + FLIGHT_ZOOM * flight)
+            val yaw = Math.toRadians(model.yaw.toDouble())
+            val pitch = Math.toRadians((model.pitch + FLIGHT_TILT * flight).coerceAtMost(89f).toDouble())
             val ex = target[0] + (dist * cos(pitch) * cos(yaw)).toFloat()
             val ey = target[1] + (dist * cos(pitch) * sin(yaw)).toFloat()
             val ez = target[2] + (dist * sin(pitch)).toFloat()
@@ -230,6 +244,8 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
             glUniform1f(uLevel, if (ground != null && hasTarget) ground.at(target[0], target[1]) + CUT_ABOVE else 1e9f)
             glUniform1f(uCut, if (ground != null) -1e9f else if (hasTarget) target[2] + CUT_ABOVE else 1e9f)
             glUniform1f(uEdge, 0f)
+            glUniform1f(uAbove, 0f)
+            if (model.flying) glUniform2f(uLow, FLIGHT_FULL, FLIGHT_FADE) else glUniform2f(uLow, LOW_FULL, LOW_FADE)
             glBindBuffer(GL_ARRAY_BUFFER, vbo)
             glEnableVertexAttribArray(0)
             glVertexAttribPointer(0, 3, GL_FLOAT, false, 0, 0)
@@ -250,6 +266,14 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
             glDisable(GL_POLYGON_OFFSET_FILL)
             // 3. The edges: Halo's hologram cyan.
             glUniform4f(uColor, 0.31f, 0.85f, 1f, 0.85f); drawElems(3, GL_LINES)
+            // In flight, also a ghost of what is overhead: a bridge to fly under.
+            if (model.flying) {
+                glDisable(GL_DEPTH_TEST)
+                glUniform1f(uAbove, OVERHEAD)
+                glUniform4f(uColor, 0.31f, 0.85f, 1f, 0.35f); drawElems(3, GL_LINES)
+                glUniform1f(uAbove, 0f)
+                glEnable(GL_DEPTH_TEST)
+            }
 
             // 4. The trail behind the player: on the floor, fading towards its
             // far end; the cutaway applies (world heights), so it hides above
@@ -259,7 +283,8 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
                 glDisable(GL_DEPTH_TEST)
                 glUniform1f(uEdge, 0f)
                 // In flight the trail is far above the ground: it shows up to the player's height.
-                glUniform1f(uCut, if (hasTarget) target[2] + CUT_ABOVE else 1e9f)
+                glUniform1f(uCut, if (hasTarget && !model.flying) target[2] + CUT_ABOVE else 1e9f)
+                if (model.flying) glUniform2f(uLow, 2e9f, 3e9f)
                 glUniformMatrix4fv(uMvp, 1, false, mvp, 0)
                 glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0)
                 glBindBuffer(GL_ARRAY_BUFFER, trailVbo)
@@ -294,7 +319,7 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
                      * the way, and some hover (the Monitor). */
                     val floor = ground?.at(m.x, m.y) ?: pos[2]
                     if (m.z > max(floor, pos[2]) + STOREY) continue
-                    val low = if (m.z < min(floor, pos[2]) - LOW_FULL) 0.4f else 1f
+                    val low = if (!model.flying && m.z < min(floor, pos[2]) - LOW_FULL) 0.4f else 1f
                     val (first, count, scale) = when (m.kind) {
                         HaloMarkerKind.VEHICLE -> Triple(65, 6, 0.55f)
                         HaloMarkerKind.WEAPON, HaloMarkerKind.HEALTH -> Triple(71, 6, 0.3f)
@@ -333,6 +358,22 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
                 val heading = if (f != null && abs(f[0]) + abs(f[1]) > 0.01f)
                     Math.toDegrees(atan2(f[1], f[0]).toDouble()).toFloat() else 0f
                 val size = max(0.45f, dist / 40f)
+                glBindBuffer(GL_ARRAY_BUFFER, markerVbo)
+                glVertexAttribPointer(0, 3, GL_FLOAT, false, 0, 0)
+                // In flight: a line down to what is straight below, with a dot there.
+                val under = model.under
+                if (model.flying && under != null && pos[2] - under > 1f) {
+                    glUniform4f(uColor, 0.85f, 0.95f, 1f, 0.55f)
+                    for (dot in 0..1) {
+                        Matrix.setIdentityM(model4, 0)
+                        Matrix.translateM(model4, 0, pos[0], pos[1], under + 0.05f)
+                        if (dot == 1) Matrix.scaleM(model4, 0, size * 0.35f, size * 0.35f, 1f)
+                        else Matrix.scaleM(model4, 0, 1f, 1f, pos[2] - under)
+                        Matrix.multiplyMM(tmp, 0, mvp, 0, model4, 0)
+                        glUniformMatrix4fv(uMvp, 1, false, tmp, 0)
+                        if (dot == 1) glDrawArrays(GL_TRIANGLE_FAN, 47, 18) else glDrawArrays(GL_LINES, 77, 2)
+                    }
+                }
                 Matrix.setIdentityM(model4, 0)
                 Matrix.translateM(model4, 0, pos[0], pos[1], pos[2] + 0.05f)
                 Matrix.rotateM(model4, 0, heading, 0f, 0f, 1f)
@@ -434,6 +475,12 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
         /** Markers this far above the floor there, or the player, still show (about 10 m: a
          *  storey, and the Monitor hovering 3 units up). */
         const val STOREY = 3.5f
+        /** In flight: tilted this many degrees further towards straight down (a slanted view puts
+         *  a flyer over somewhere else), and this much further away. */
+        const val FLIGHT_TILT = 28f; const val FLIGHT_ZOOM = 0.4f
+        /** The layers below stay clear, dimming a little with depth; ones this far overhead are ghosts. */
+        const val FLIGHT_FULL = 15f; const val FLIGHT_FADE = 90f
+        const val OVERHEAD = 25f
         /** Waypoints: half-size, and how far out they stay (of the half-view). */
         const val WAYPOINT = 0.035f; const val EDGE = 0.92f
     }
@@ -458,6 +505,10 @@ class HaloMapModel {
     @Volatile var scene: HaloMapScene? = null
     @Volatile var pos: FloatArray? = null
     @Volatile var fwd: FloatArray? = null
+    /** Flying: the map is cut at the player's height, seen from higher up and further away. */
+    @Volatile var flying = false
+    /** Flying: the height of what is straight below, if known. */
+    @Volatile var under: Float? = null
     /** The floor heights the cutaway follows; null: cut level with the player. */
     @Volatile var ground: HaloGround? = null
     /** Units, vehicles and pickups near the player. */

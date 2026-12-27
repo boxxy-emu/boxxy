@@ -24,8 +24,10 @@ import kotlin.math.sqrt
  *    earlier loads stay behind.)
  *  - Data arrays carry '@t@d' at +0x28 and their data at +0x34.  "players":
  *    212-byte datums, the player's unit handle at +0x34.  "object": 12-byte
- *    entries, the object at +8.  Object +0x0C position, +0x24 facing, +0x4C
- *    (u16) the cluster -- the room -- it is in.
+ *    entries, the object at +8.  Object +0x0C position, +0x24 facing, +0x30
+ *    up, +0x4C (u16) the cluster -- the room -- it is in, +0xCC the object it
+ *    is attached to: the vehicle a unit rides in.  An attached object's
+ *    position and facing are relative to that one, and its cluster is 0xFFFF.
  *
  * The BSP layout (collision BSP at sbsp +0xB0, structure leaves +0xE0,
  * materials +0xA4, portals +0x154) is the one tools/halo-map/bsp.py reads from
@@ -43,6 +45,8 @@ data class HaloSnapshot(
     val cluster: Int,
     val pos: FloatArray?,
     val fwd: FloatArray?,
+    /** In a vehicle that flies.  ([pos], [fwd] and [cluster] are those of any vehicle the player is in.) */
+    val flying: Boolean = false,
     /** Other things around the player worth showing (see [HaloLive.markers]). */
     val markers: List<HaloMarker> = emptyList(),
     /** The game's own waypoints on screen now: world positions. */
@@ -57,6 +61,7 @@ data class HaloMarker(val kind: HaloMarkerKind, val x: Float, val y: Float, val 
 
 class HaloLive {
     private var key: Pair<Long, Int>? = null
+    private var tagsAt = 0L
     private var tagArray = 0L
     private var scnrData = 0L
     var map: String? = null; private set
@@ -72,11 +77,15 @@ class HaloLive {
         return GuestRam.cstr(phys(u32(e, 16)))
     }
 
-    private fun loadTags(): Boolean {
+    /** The level's tables, kept for a while: read again every [TAGS_MS], and at
+     *  once if no section matched ([tick]).  A save state is loaded while this
+     *  runs, and tables read halfway through one are wrong with the right [key]. */
+    private fun loadTags(now: Long): Boolean {
         val hdr = GuestRam.read(TAG_INDEX, 16) ?: return false
         val arr = u32(hdr, 0); val scnr = u32(hdr, 4); val count = hdr.getInt(12)
         if (count <= 0 || count > 20000) return false
-        if (key == scnr to count) return true
+        val same = key == scnr to count
+        if (same && now - tagsAt < TAGS_MS) return true
         tagArray = arr
         val scnrEntry = GuestRam.read(phys(arr) + (scnr and 0xFFFF) * 32, 32) ?: return false
         if (u32(scnrEntry, 12) != scnr) return false
@@ -92,8 +101,8 @@ class HaloLive {
                            u32(list, i * 32 + 8), list.getInt(i * 32 + 4),
                            phys(arr) + (tid and 0xFFFF) * 32)
         }
-        key = scnr to count
-        obj = -1L
+        key = scnr to count; tagsAt = now
+        if (!same) obj = -1L
         return true
     }
 
@@ -130,13 +139,31 @@ class HaloLive {
         return FloatArray(3) { p.getFloat(it * 4) }
     }
 
+    /** What [o] (the start of an object) is attached to, or itself, with the
+     *  handle (NONE for itself); null if that is gone. */
+    private fun root(o: ByteBuffer): Pair<ByteBuffer, Long>? {
+        var at = o; var handle = NONE
+        val oh by lazy { GuestRam.read(OBJECT_HDR, 0x38) }
+        repeat(4) {                                      // a gunner on a vehicle on a dropship
+            val up = u32(at, ATTACHED)
+            if (up == NONE) return at to handle
+            val i = up and 0xFFFF
+            if (i >= u16(oh ?: return null, 0x20)) return null
+            val e = GuestRam.read(phys(u32(oh!!, 0x34)) + i * 12, 12) ?: return null
+            if (u16(e, 0).toLong() != up shr 16) return null
+            at = GuestRam.read(phys(u32(e, 8)), HEAD) ?: return null
+            handle = up
+        }
+        return null
+    }
+
     private fun objectPosition(handle: Long): FloatArray? {
         val oh = GuestRam.read(OBJECT_HDR, 0x38) ?: return null
         val i = handle and 0xFFFF
         if (i >= u16(oh, 0x20)) return null
         val e = GuestRam.read(phys(u32(oh, 0x34)) + i * 12, 12) ?: return null
         if (u16(e, 0).toLong() != handle shr 16) return null       // gone, its slot reused
-        val o = GuestRam.read(phys(u32(e, 8)), PARENT + 4) ?: return null
+        val o = root(GuestRam.read(phys(u32(e, 8)), HEAD) ?: return null)?.first ?: return null
         return FloatArray(3) { o.getFloat(0x0C + it * 4) }
     }
 
@@ -186,12 +213,12 @@ class HaloLive {
      * (found on the Thor, 2026-12-25).  Each 12-byte entry: salt u16 at 0,
      * the object type in byte 3 (0 biped, 1 vehicle, 2 weapon, 3 equipment,
      * ...), the object at 8.  In the object: its tag at 0, position at 0x0C,
-     * the parent object at 0x74 (a held weapon's holder; a passenger's
-     * vehicle), body health at 0x90 (dead units at or below 0; the Monitor
+     * a weapon's owner at 0x74 (kept after the owner dies), the object it is
+     * attached to at 0xCC (a passenger's vehicle), body health at 0x90 (dead units at or below 0; the Monitor
      * 1.0), shields at 0x94, and a unit's team at 0x68 (see [unitKind]).
-     * [myParent]: the vehicle the player is in, if any, left out too.
+     * [myVehicle]: the vehicle the player is in, if any, left out too.
      */
-    private fun markers(me: FloatArray, myParent: Long): List<HaloMarker> {
+    private fun markers(me: FloatArray, myVehicle: Long): List<HaloMarker> {
         val oh = GuestRam.read(OBJECT_HDR, 0x38) ?: return emptyList()
         val max = u16(oh, 0x20).coerceAtMost(4096)
         val table = GuestRam.read(phys(u32(oh, 0x34)), max * 12) ?: return emptyList()
@@ -206,10 +233,12 @@ class HaloLive {
             val type = table.get(i * 12 + 3).toInt() and 0xFF
             if (type > 3) continue
             val handle = (salt.toLong() shl 16) or i.toLong()
-            if (handle == playerHandle || handle == myParent) continue
-            val o = GuestRam.read(phys(u32(table, i * 12 + 8)), 0x98) ?: continue
+            if (handle == playerHandle || handle == myVehicle) continue
+            val o = GuestRam.read(phys(u32(table, i * 12 + 8)), HEAD) ?: continue
             if (type == 0 && o.getFloat(0x90) <= 0f) { dead += handle; continue }
-            val parent = u32(o, PARENT)
+            // Riding in a vehicle, or a vehicle's own gun: the vehicle shows instead.
+            if (u32(o, ATTACHED) != NONE) continue
+            val owner = u32(o, OWNER)
             val x = o.getFloat(0x0C); val y = o.getFloat(0x10); val z = o.getFloat(0x14)
             val dx = x - me[0]; val dy = y - me[1]; val dz = z - me[2]
             val d2 = dx * dx + dy * dy + dz * dz
@@ -226,9 +255,8 @@ class HaloLive {
             }
             if (d2 > range * range) continue
             when {
-                parent == 0xFFFFFFFFL -> out += HaloMarker(kind, x, y, z)
-                type >= 2 -> dropped += parent to HaloMarker(kind, x, y, z)   // held: by whom?
-                // else a unit riding in a vehicle: the vehicle shows instead
+                type < 2 || owner == NONE -> out += HaloMarker(kind, x, y, z)
+                else -> dropped += owner to HaloMarker(kind, x, y, z)   // held: by whom?
             }
         }
         for ((holder, m) in dropped) if (holder in dead) out += m
@@ -254,24 +282,45 @@ class HaloLive {
         return b.get(name.length).toInt() == 0 && b.getInt(0x28) == SIGNATURE
     }
 
+    /** A Banshee, or a dropship (as a passenger), by its tag's name. */
+    private fun flies(tag: Long): Boolean {
+        if (tag != flierTag) {
+            flierTag = tag
+            val name = tagName(tag) ?: ""
+            flier = FLIERS.any { it in name }
+        }
+        return flier
+    }
+    private var flierTag = -1L
+    private var flier = false
+
     fun tick(): HaloSnapshot? {
         // Reloads the level's tables when the tag index changes (a new level, or a load).
-        if (!loadTags()) { key = null; return null }
+        val now = System.currentTimeMillis()
+        if (!loadTags(now)) { key = null; return null }
         val loaded = sections.filter { s ->
             GuestRam.read(s.tagEntry + 20, 4)?.let { u32(it, 0) != 0L } == true
         }
         val section = loaded.singleOrNull()
+        if (section == null) key = null
         val goal = objective()
-        val now = System.currentTimeMillis()
         if (obj < 0 || now - objAt > 2000) { obj = findObject(); objAt = now }
         if (obj < 0) return HaloSnapshot(map, section, -1, null, null, objective = goal)
-        /* Through the parent field (PARENT), for the vehicle the player rides in. */
-        val o = GuestRam.read(obj, PARENT + 4) ?: return HaloSnapshot(map, section, -1, null, null, objective = goal)
+        /* The player, or the vehicle they are in: a rider's own position is
+         * relative to it, and put the map at the level's origin. */
+        val (o, vehicle) = GuestRam.read(obj, HEAD)?.let { root(it) } ?: return HaloSnapshot(map, section, -1, null, null, objective = goal)
         val pos = floatArrayOf(o.getFloat(0x0C), o.getFloat(0x10), o.getFloat(0x14))
         val fwd = floatArrayOf(o.getFloat(0x24), o.getFloat(0x28), o.getFloat(0x2C))
+        if (vehicle != NONE) {
+            /* The way it is headed, also with the nose straight up or down,
+             * where the facing has no direction on the map but the roof does. */
+            val z = fwd[2]
+            fwd[0] -= z * o.getFloat(0x30); fwd[1] -= z * o.getFloat(0x34)
+        }
         if (pos.any { it.isNaN() || it > 1e5f || it < -1e5f }) return HaloSnapshot(map, section, -1, null, null, objective = goal)
         val cluster = u16(o, 0x4C).let { if (it == 0xFFFF) -1 else it }
-        return HaloSnapshot(map, section, cluster, pos, fwd, markers(pos, u32(o, PARENT)), waypoints(), goal)
+        return HaloSnapshot(map, section, cluster, pos, fwd,
+                            vehicle != NONE && flies(u32(o, 0)), markers(pos, vehicle), waypoints(), goal)
     }
 
     companion object {
@@ -282,8 +331,15 @@ class HaloLive {
          *  the game state block, which is always at the same place. */
         const val NAV_POINTS = 0x628B0L
         const val OBJECTIVE = 0x62550L
-        /** In an object: the parent object's handle (0xFFFFFFFF: none). */
-        private const val PARENT = 0x74
+        /** In an object: the handle of a weapon's owner, and of the object this
+         *  one is attached to; NONE if there is none. */
+        private const val OWNER = 0x74
+        private const val ATTACHED = 0xCC
+        private const val NONE = 0xFFFFFFFFL
+        private val FLIERS = listOf("banshee", "pelican", "dropship")
+        private const val TAGS_MS = 2000L
+        /** How much of an object is read. */
+        private const val HEAD = ATTACHED + 4
         /** World units (about 3 m each): units this close show, about Halo's
          *  own sense of "nearby"; vehicles from further, as landmarks;
          *  pickups only close by, so a battlefield's dropped guns stay calm. */

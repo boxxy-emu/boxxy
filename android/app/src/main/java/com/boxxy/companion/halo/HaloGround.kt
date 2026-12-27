@@ -160,6 +160,16 @@ class HaloFloors(private val sec: HaloSection) {
         return below?.let { c to it }
     }
 
+    /** The height of the highest surface under [pos], or null. */
+    fun under(pos: FloatArray): Float? {
+        val i = ((pos[0] - x0) / cell + 0.5f).toInt(); val j = ((pos[1] - y0) / cell + 0.5f).toInt()
+        if (z.isEmpty() || i !in 0 until w || j !in 0 until h) return null
+        var best: Float? = null
+        for (k in first[j * w + i] until first[j * w + i + 1])
+            if (z[k] < pos[2] + STEP && (best == null || z[k] > best)) best = z[k]
+        return best
+    }
+
     /** Spread from column [start] at height [height] over floors within a step of each other, then fill the rest. */
     private fun follow(start: Int, height: Float): HaloGround {
         val out = FloatArray(w * h); val done = BooleanArray(w * h)
