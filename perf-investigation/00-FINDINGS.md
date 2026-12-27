@@ -6104,5 +6104,6 @@ that expects its reports in memory once it sees the semaphore); for that,
 flush at a semaphore release only for titles that need it.
 
 Also seen: the first stock-driver run after Turnip logged 85 "Shader
-compilation failed" lines from AdrenoVK, later runs 0-1. Cause not confirmed
-(suspected: the pipeline cache left by the other driver).
+compilation failed" lines from AdrenoVK, later runs 0-1. Probably harmless:
+with background compilation, pipelines are first requested with
+FAIL_ON_PIPELINE_COMPILE_REQUIRED, and a cold cache refuses them all.
