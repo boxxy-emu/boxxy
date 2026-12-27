@@ -6224,3 +6224,75 @@ slot 7 frame-time loss in the table above did not repeat, so it was noise. The
 stock driver's GPU rise against main is not from this commit. Why Turnip works
 harder on slot 6 is not known (a guess: it picks tiled or direct rendering per
 pass, and the merged passes land on the other side).
+
+---
+
+## DD. FEX REVIEWED AGAIN; SSE FLOATS STILL GO THROUGH C HELPERS (2026-12-26)
+
+Read FEX 48d71752e..1a5f14aa0 (306 commits, 2026-09-20 to 12-23). Analysis
+only: nothing below has been built.
+
+**Lead: SSE arithmetic.** FEX emits native NEON for it; we call a C helper per
+instruction (`gen_fp_sse` -> `helper_mulps_xmm` etc. -> softfloat's hardfloat
+path, once per lane), and `shufps` is a helper too. Calls per 10 s (Halo CE in
+play, the others cold-booted to title screens and demos), millions, from the DC PGO dumps (differences between
+consecutive 10 s dumps, so boot and videos are separated; instrumented build,
+which is slower than a normal one):
+
+| | packed | scalar | shuffles | `lookup_tb_ptr` for scale |
+|---|---|---|---|---|
+| Halo CE, slots 1/5/7 | 50-70 | 1-7 | 9-12 | 5-21 |
+| Halo 2 | 57-74 | 135-197 | 10-14 | 11-13 |
+| JSRF | 138-180 | 44-66 | 21-26 | 17-20 |
+| Jade Empire | 28 | 200-289 | 4 | 4-6 |
+
+Halo CE in combat is ~250k calls/frame. MMX helpers: 134M per 10 s in Jade's
+videos, 0 in Halo gameplay.
+
+**Priced: ~3% of the vCPU in Halo CE, so not worth a native SSE backend for
+it.** simpleperf cpu-cycles at 2 kHz, 10-12 s per scene, one run each, merged
+build (4927f35c96), share of vCPU-thread cycles inside the SSE float helpers
+and the float32 code they call:
+
+| scene | SSE floats | of which `soft_f32_*` | TB lookup | fps shown |
+|---|---|---|---|---|
+| Halo CE slot 7 | 3.0% | 0.7% | 9.4% | - |
+| Halo CE slot 5 | 2.8% | 0.7% | 9.5% | 27.9 |
+| Halo 2 main menu | 7.2% | 0.5% | 4.3% | 29.8 |
+| JSRF title | 9.6% | 2.1% | 9.6% | 59.8 |
+| Jade Empire title | 18.2% | 2.1% | 9.2% | 59.8 |
+
+These are ceilings on the helper bodies: native code still has to do the math.
+They leave out the register sync/reload TCG emits around each call, which sits
+in generated code. Halo 2, JSRF and Jade were at menus or title screens at
+full speed; their gameplay is not profiled, and that is what would change the
+verdict.
+
+**Small lead found on the way: multiplying by zero takes the slow path.**
+`f32_addsubmul_post` only skips softfloat when BOTH inputs are zero, so
+0 x normal computes the result natively and then again in `soft_f32_mul`
+(0.7% of the vCPU in Halo CE, 2.1% in JSRF). The product is an exact signed
+zero with no flags raised, so for mul either input being zero should be
+enough. How many of the slow calls are zeros (not denormals, or a cleared
+inexact flag) has not been counted. Not built.
+
+If the SSE work is picked up:
+1. Cheap step: the XMM helpers are plain `DEF_HELPER_n`, so TCG syncs and
+   reloads every global around each call. They touch only xmm_regs and
+   sse_status, so `TCG_CALL_NO_RWG` looks valid (check). Not the MMX forms
+   without checking: MMX overlaps the x87 registers.
+2. Full step: native code. The TCG `*_f32` ops exist (x87); packed needs new
+   vector ops. To get right: MXCSR rounding/FZ/DAZ against the FPCR the x87
+   code sets, min/max operand order, x86's negative default NaN (no FEAT_AFP on
+   the Thor to do it in hardware), and the sticky MXCSR flags.
+
+**Same bug as FEX's c87ff7d02, harmless:** `punpckl*` with an MMX memory
+operand should read 4 bytes; our decoder reads 8 (`W,x`), as does QEMU's. Only
+matters if the extra bytes cross into an unmapped page.
+
+**Already right here:** FXAM classes (6788bcf26), BSF/BSR with a repne prefix
+(afee4dcc9), the 0x82 alias (7b909d31e).
+
+**Not applicable:** AVX/SHA/SSE4.2 work, Wine/Linux syscalls and signals, the
+Oryon-3 NEP erratum (no AFP here), 128-bit divide. **Not worth it:** the disk
+code cache; translation was 4.5% of the vCPU even during boot (AU).
