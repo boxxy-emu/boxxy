@@ -148,11 +148,14 @@ typedef struct SurfaceBinding {
     VmaAllocation allocation_scratch;
 
     bool initialized;
+    bool color_rendered;    /* a colour draw or clear has landed since the
+                             * surface was created from guest memory */
 } SurfaceBinding;
 
 typedef struct ShaderModuleInfo {
     int refcnt;
     bool pending;           /* compiling in the background (draw.c) */
+    struct CompileJob *job; /* its job while pending */
     char *glsl;
     GByteArray *spirv;
     VkShaderModule module;
@@ -394,6 +397,7 @@ typedef struct PGRAPHVkState {
     int blend_constants_resend;
     bool blend_constants_stale; /* a no-colour pipeline was bound since */
     float blend_constants[4]; /* last value set in the command buffer */
+    uint32_t max_1d_compute_group_size;
     VkDevice device;
     VmaAllocator allocator;
     uint32_t allocator_last_submit_index;

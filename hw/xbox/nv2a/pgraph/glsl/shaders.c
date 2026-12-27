@@ -63,6 +63,7 @@ static const struct {
     { NV_PGRAPH_SETUPRASTER, NV_PGRAPH_SETUPRASTER_FRONTFACEMODE |
                              NV_PGRAPH_SETUPRASTER_BACKFACEMODE |
                              NV_PGRAPH_SETUPRASTER_POINTSMOOTHENABLE |
+                             NV_PGRAPH_SETUPRASTER_LIGHT_TWO_SIDE_ENABLE |
                              NV_PGRAPH_SETUPRASTER_Z_FORMAT |
                              NV_PGRAPH_SETUPRASTER_WINDOWCLIPTYPE },
     { NV_PGRAPH_SHADERCLIPMODE, 0xFFFFFFFF },

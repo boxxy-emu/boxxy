@@ -259,6 +259,10 @@ void pgraph_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
         hwaddr context_address =
             PG_GET_MASK(NV_PGRAPH_CHANNEL_CTX_POINTER,
                      NV_PGRAPH_CHANNEL_CTX_POINTER_INST) << 4;
+        // See https://github.com/XboxDev/nxdk/blob/fc80bac41477b51d0be72dfad02a82157e4cd98c/lib/pbkit/pbkit.c#L1281
+        const hwaddr vsh_const_offset = 0x231C;
+        const hwaddr vsh_const_size =
+            NV2A_VERTEXSHADER_CONSTANTS * 4 * sizeof(uint32_t);
 
         if (val & NV_PGRAPH_CHANNEL_CTX_TRIGGER_READ_IN) {
 #if DEBUG_NV2A
@@ -277,9 +281,46 @@ void pgraph_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
 
             pgraph_reg_w(pg, NV_PGRAPH_CTX_USER, context_user);
             // pgraph_set_context_user(d, context_user);
+
+            if (context_user & NV_PGRAPH_CTX_USER_CHANNEL_3D) {
+                assert(context_address + vsh_const_offset + vsh_const_size <=
+                       memory_region_size(&d->ramin));
+                const uint32_t *vsh_const_ptr =
+                    (const uint32_t *)(context_ptr + vsh_const_offset);
+                for (unsigned int i = 0; i < NV2A_VERTEXSHADER_CONSTANTS; ++i) {
+                    for (int j = 3; j >= 0; --j) {
+                        uint32_t c = ldl_le_p(vsh_const_ptr++);
+                        if (pg->vsh_constants[i][j] != c) {
+                            pg->vsh_constants[i][j] = c;
+                            pg->vsh_constants_dirty[i] = true;
+                        }
+                    }
+                }
+            }
         }
         if (val & NV_PGRAPH_CHANNEL_CTX_TRIGGER_WRITE_OUT) {
-            /* do stuff ... */
+            assert(context_address < memory_region_size(&d->ramin));
+
+            uint8_t *context_ptr = d->ramin_ptr + context_address;
+            uint32_t context_user = pgraph_reg_r(pg, NV_PGRAPH_CTX_USER);
+            stl_le_p((uint32_t *)context_ptr, context_user);
+
+            if (context_user & NV_PGRAPH_CTX_USER_CHANNEL_3D) {
+                assert(context_address + vsh_const_offset + vsh_const_size <=
+                       memory_region_size(&d->ramin));
+                uint32_t *vsh_const_ptr =
+                    (uint32_t *)(context_ptr + vsh_const_offset);
+                for (unsigned int i = 0; i < NV2A_VERTEXSHADER_CONSTANTS; ++i) {
+                    for (int j = 3; j >= 0; --j) {
+                        stl_le_p(vsh_const_ptr++, pg->vsh_constants[i][j]);
+                    }
+                }
+            }
+            memory_region_set_dirty(
+                &d->ramin, context_address,
+                (context_user & NV_PGRAPH_CTX_USER_CHANNEL_3D)
+                    ? vsh_const_offset + vsh_const_size
+                    : sizeof(context_user));
         }
 
         break;
@@ -354,7 +395,6 @@ void pgraph_init(NV2AState *d)
     pg->frame_time = 0;
     pg->draw_time = 0;
 
-    pg->material_alpha = 0.0f;
 
     {
         const float pf_1_l = 0.0f;
@@ -1288,6 +1328,14 @@ DEF_METHOD(NV097, SET_COLOR_MATERIAL)
              (parameter >> 4) & 3);
     PG_SET_MASK(NV_PGRAPH_CSV0_C, NV_PGRAPH_CSV0_C_SPECULAR,
              (parameter >> 6) & 3);
+    PG_SET_MASK(NV_PGRAPH_CSV0_C, NV_PGRAPH_CSV0_C_BACK_EMISSION,
+                (parameter >> 8) & 3);
+    PG_SET_MASK(NV_PGRAPH_CSV0_C, NV_PGRAPH_CSV0_C_BACK_AMBIENT,
+                (parameter >> 10) & 3);
+    PG_SET_MASK(NV_PGRAPH_CSV0_C, NV_PGRAPH_CSV0_C_BACK_DIFFUSE,
+                (parameter >> 12) & 3);
+    PG_SET_MASK(NV_PGRAPH_CSV0_C, NV_PGRAPH_CSV0_C_BACK_SPECULAR,
+                (parameter >> 14) & 3);
 }
 
 DEF_METHOD(NV097, SET_FOG_MODE)
@@ -1828,7 +1876,8 @@ DEF_METHOD_INC(NV097, SET_MATERIAL_EMISSION)
 
 DEF_METHOD(NV097, SET_MATERIAL_ALPHA)
 {
-    pg->material_alpha = *(float*)&parameter;
+    pg->ltctxa[NV_IGRAPH_XF_LTCTXA_CM_COL][3] = parameter;
+    pg->ltctxa_dirty[NV_IGRAPH_XF_LTCTXA_CM_COL] = true;
 }
 
 DEF_METHOD(NV097, SET_SPECULAR_ENABLE)
@@ -1839,6 +1888,14 @@ DEF_METHOD(NV097, SET_SPECULAR_ENABLE)
 DEF_METHOD(NV097, SET_LIGHT_ENABLE_MASK)
 {
     PG_SET_MASK(NV_PGRAPH_CSV0_D, NV_PGRAPH_CSV0_D_LIGHTS, parameter);
+}
+
+DEF_METHOD(NV097, SET_LIGHT_TWO_SIDE_ENABLE)
+{
+    PG_SET_MASK(NV_PGRAPH_CSV0_C, NV_PGRAPH_CSV0_C_LIGHT_TWO_SIDE_ENABLE,
+                parameter);
+    PG_SET_MASK(NV_PGRAPH_SETUPRASTER,
+                NV_PGRAPH_SETUPRASTER_LIGHT_TWO_SIDE_ENABLE, parameter);
 }
 
 static unsigned int kelvin_map_texgen(uint32_t parameter, unsigned int channel)
@@ -1916,11 +1973,7 @@ DEF_METHOD_INC(NV097, SET_TEXTURE_MATRIX_ENABLE)
 
 DEF_METHOD(NV097, SET_POINT_SIZE)
 {
-    if (parameter > NV097_SET_POINT_SIZE_V_MAX) {
-        return;
-    }
-
-    pgraph_reg_w(pg, NV_PGRAPH_POINTSIZE, parameter);
+    pgraph_set_point_size(pg, parameter);
 }
 
 DEF_METHOD_INC(NV097, SET_PROJECTION_MATRIX)
@@ -2019,6 +2072,26 @@ DEF_METHOD_INC(NV097, SET_SCENE_AMBIENT_COLOR)
     // ??
     pg->ltctxa[NV_IGRAPH_XF_LTCTXA_FR_AMB][slot] = parameter;
     pg->ltctxa_dirty[NV_IGRAPH_XF_LTCTXA_FR_AMB] = true;
+}
+
+DEF_METHOD_INC(NV097, SET_BACK_SCENE_AMBIENT_COLOR)
+{
+    int slot = (method - NV097_SET_BACK_SCENE_AMBIENT_COLOR) / 4;
+    pg->ltctxa[NV_IGRAPH_XF_LTCTXA_BR_AMB][slot] = parameter;
+    pg->ltctxa_dirty[NV_IGRAPH_XF_LTCTXA_BR_AMB] = true;
+}
+
+DEF_METHOD(NV097, SET_BACK_MATERIAL_ALPHA)
+{
+    pg->ltctxa[NV_IGRAPH_XF_LTCTXA_BCM_COL][3] = parameter;
+    pg->ltctxa_dirty[NV_IGRAPH_XF_LTCTXA_BCM_COL] = true;
+}
+
+DEF_METHOD_INC(NV097, SET_BACK_MATERIAL_EMISSION)
+{
+    int slot = (method - NV097_SET_BACK_MATERIAL_EMISSION) / 4;
+    pg->ltctxa[NV_IGRAPH_XF_LTCTXA_BCM_COL][slot] = parameter;
+    pg->ltctxa_dirty[NV_IGRAPH_XF_LTCTXA_BCM_COL] = true;
 }
 
 DEF_METHOD_INC(NV097, SET_VIEWPORT_OFFSET)

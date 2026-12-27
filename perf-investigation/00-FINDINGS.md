@@ -6060,3 +6060,167 @@ thread: grid 8-50 ms per section, ground 0-20 ms per floor change.  Checked on
 the Thor: slots 1, 2, 5, 6, 7, 8; jumping in slot 1 (no recomputing, only the
 marker moves); dropping a storey in slot 7.  Not checked: The Library's
 overlapping floors, lifts, light bridges, flying.
+
+## DC. UPSTREAM SYNC DECEMBER, BATCH 1: HALF THE RENDER PASSES, AND ONE CHANGE LEFT OUT (2026-12-26)
+
+Upstream reviewed from dc10b4cea9 to ed6d226282 (46 commits, 18 touch
+emulation). Batch 1, cherry-picked: compute workgroup size loop (6ddf77b697),
+occlusion queries inside the render pass (2ec8a5f240), uniforms in one memcpy
+(9896f073e7).
+
+Cross-build runs in the order old, new, new, old; 360 frames each, 3x scale,
+all four changes in "new" (including the one dropped below). Counters from a
+temporary line in `nv2a_profile_dump_history`, per frame over 300 frames:
+
+| Turnip 26.3.0-R3 | render passes | queries | NV2A CPU ms | fence wait ms | GPU MHz-busy |
+|---|---|---|---|---|---|
+| slot 5 | 80 -> 63 | 17 | 9.8 -> 9.9 | 18.2 -> 18.8 | 302 -> 300 |
+| slot 6 (pause menu) | 19 -> 7 | 11 | 4.08 -> 3.95 | 10.2 -> 9.9 | 180 -> 170 |
+| slot 7 | 70 -> 35 | 35 | 9.9 -> 9.5 | 20.7 -> 20.4 | 317 -> 302 |
+
+Frame rate unchanged on Turnip (33.5 ms; slot 7 ~35 ms, slow frames 21/36 old,
+26/24 new). Not measured: Halo's opening level, where upstream saw 264 -> 28
+render passes; no save there.
+
+**Left out: b0b59025ef "Flush pending reports before report context changes".**
+It adds a `pgraph_vk_finish` (submit + fence wait) at every
+SET_CONTEXT_DMA_REPORT and BACK_END_WRITE_SEMAPHORE_RELEASE with reports
+pending: one more per frame in Halo. On the Thor's stock Adreno driver that
+costs frame rate (slot 7, measured pass after a discarded or equal warm-up):
+
+| build | mean frame ms | frames > 50 ms of 359 |
+|---|---|---|
+| old | 47.6 46.9 47.4 47.2 | 260 254 258 274 |
+| batch 1 with it | 48.7 48.9 49.0 49.0 | 307 317 316 317 |
+| batch 1 without it | 47.4 47.1 | 273 266 |
+
+It fixes upstream #3232 (reports written through a later report DMA context),
+found by nxdk_pgraph_tests; no game is named there.
+
+**Cheaper fix if a game needs it (idea, not built):** store `pg->dma_report` in
+each QueryReport when it is queued and write the result through that, so a
+context change needs no flush. That does not cover the semaphore case (a game
+that expects its reports in memory once it sees the semaphore); for that,
+flush at a semaphore release only for titles that need it.
+
+Also seen: the first stock-driver run after Turnip logged 85 "Shader
+compilation failed" lines from AdrenoVK, later runs 0-1. Probably harmless:
+with background compilation, pipelines are first requested with
+FAIL_ON_PIPELINE_COMPILE_REQUIRED, and a cold cache refuses them all.
+
+**Batch 2** (11 fixes: point sprites, SET_POINT_SIZE, two-sided lighting, logic
+ops, vsh constants on a context switch, degenerate triangles and lines, Conexant
+field counter, two GL fixes). Baseline is batch 1 as kept.
+
+- Speed (Turnip, 360 frames): slot 7 mean ms, old 35.1 35.2 35.2 36.5 35.7, new
+  35.3 36.3 35.9 35.4 35.7 35.6: within the noise. The first four runs alone
+  looked like +0.9 ms. Slots 6 and 1 unchanged at 33.5. NV2A CPU, render passes
+  and GPU busy unchanged.
+- `debug.xemu.shader_dirty=2`: 0 missed, 2 windows each in Halo slot 7 and Jade
+  Empire. The mode is read every ~10 s and applies to the NEXT window, so a run
+  under ~20 s prints only "mode 1" and proves nothing.
+- Stock driver and OpenGL render slot 7 correctly. OpenGL runs it at 5 fps, on
+  the old build too.
+- Old save states load. Two-sided lighting and logic ops themselves were not
+  exercised: no game in the library is known to need them.
+
+**Garbage on screen while shaders compile (older bug, not from the sync): fixed.**
+Loading Jade Empire's title-screen save with cold shaders flashed bright green
+with pink bars. The build without batch 2 did it too; the sync brings it out
+because it changes shader hashes, so each game compiles again once.
+
+- **Cause:** a new surface starts with whatever guest memory held, and
+  background compilation skipped the draw that covers it. The skips were in
+  the glow chain (640x480 -> 320x240 -> 160x120 -> 80x60 twice), so stale
+  80x60 pixels were blown up over the screen.
+- **Fix:** a colour draw into a surface nothing has rendered to yet waits for
+  its shaders, which move to the front of the compile queue
+  (`color_rendered`, `wait_for_draw_compile`). Other draws are still skipped.
+- **Measured (one build, switch on/off):** green frames at 60 fps, off 1, 2,
+  22, 21, 23, 23; on 0 in all 6. The four long ones had the old build's caches,
+  as after an update; from empty caches the flash is only 1-2 frames.
+- **Cost, once per new shader:** 2-7 waits per boot + state load, 16-64 ms
+  each, plus one of ~130 ms at the Xbox boot picture. Warm speed unchanged
+  (slot 7: 35.6 35.7 34.8 before, 35.6 35.4 35.0 after).
+- **Left alone:** a surface rendered once and kept can still lose a skipped
+  draw that is not its first.
+
+**Batch 3** (04ff7fb4a7, RCP/RCC round towards zero, upstream #1096). As
+written it does nothing useful here. A compute probe ran the shader's function
+on 2^20 values, compared with the truncated 1/x:
+
+| Adreno 740, Turnip and stock alike | exact | 1 ulp high |
+|---|---|---|
+| plain 1/x | 510,356 | 538,220 |
+| upstream fix | 518,100 | 530,476 |
+| integer version (ours) | 1,048,576 | 0 |
+
+The fix reads the sign of `fma(r, src, -1)`, but `fma` is not fused on this GPU
+(0 of 2^20 results match a fused one, all match an unfused one), so r * src
+rounds to exactly 1. We multiply the 24-bit significands instead and take the
+sign of the low 32 bits. **The same applies to the fma-based cross products in
+geom.c and psh.c: they do not get the extra precision they were written for.**
+Not measured what that costs.
+
+Speed: slot 7 mean ms, before 36.1 35.7 36.3, after 36.3 36.6 36.5 35.2; slots
+5, 6 and 1 unchanged. Pictures match; OpenGL and the stock driver work. No game
+that the rounding visibly fixes was tested.
+
+**PGO redone after the three batches.** Two faults found in the tooling:
+
+- `pgo-collect.sh` merged every 10 s dump of a session, but dumps are appended
+  and hold running totals, so counts were summed once per dump (31 times for
+  Halo) and the start of each session weighed most. It now keeps the last
+  complete dump. All earlier profiles had this.
+- It installed the debug APK (other signing key than the installed app: refused,
+  or an uninstall that deletes the saves) and tapped library positions that no
+  longer exist. It now uses the release APK and `autolaunch`.
+
+Old profile (Oct 29) against new on the same source, order o n n o o n:
+
+| | NV2A thread ms old -> new | vCPU ms | mean frame ms |
+|---|---|---|---|
+| slot 7 | 10.16 -> 10.05 | 27.9 -> 27.9 | 35.8 -> 35.3 |
+| slot 5 | 10.43 -> 10.22 | 26.4 -> 26.5 | 33.6 -> 33.6 |
+| slot 6 | 4.08 -> 4.02 | 9.8 -> 9.8 | 33.5 -> 33.5 |
+| Jade Empire slot 1 (2 runs each) | 5.17 -> 5.16 | 5.48 -> 5.53 | 17.5 -> 17.7 |
+
+NV2A thread 1-2% better in Halo, the same sign in all three slots; the rest is
+within the noise.
+
+**Whole branch against main, directly: slightly slower.** Main (acb886bcec)
+against the finished branch, both with counters, order o n n o o n after a
+warm-up of each, means of 3 runs:
+
+| | render passes | GPU MHz-busy | fence wait ms | NV2A thread ms | vCPU ms | mean frame ms |
+|---|---|---|---|---|---|---|
+| Turnip slot 7 | 70 -> 35 | 308 -> 311 | 20.3 -> 20.7 | 9.92 -> 9.63 | 27.1 -> 27.2 | 34.9 -> 35.4 |
+| Turnip slot 5 | 80 -> 63 | 298 -> 298 | 18.3 -> 18.4 | 10.09 -> 9.87 | 25.7 -> 25.9 | 33.6 -> 33.5 |
+| Turnip slot 6 | 19 -> 7 | 180 -> 194 | 10.3 -> 11.1 | 4.06 -> 4.02 | 9.8 -> 10.1 | 33.5 -> 33.5 |
+| stock slot 7 | 67 -> 34 | 311 -> 324 | 25.1 -> 26.4 | 12.97 -> 12.45 | 33.2 -> 34.0 | 47.6 -> 48.0 |
+
+Slot 7 runs, Turnip: old 35.3 34.6 34.9, new 35.5 35.2 35.6. The NV2A thread
+does less; the GPU does more. Slot 6 is the clear case (+8%, no overlap), and
+batch 1 as kept already showed it: 189-191 MHz-busy as the batch 2 baseline,
+against 170 with the report flush. So the batch 1 table above, measured with
+the flush, does not describe what was kept. Isolated next.
+
+**It is the queries inside the render pass (2ec8a5f240), on Turnip, in slot 6.**
+Main, the branch, and the branch without that commit; 3 runs each, interleaved:
+
+| | main | branch | branch without it |
+|---|---|---|---|
+| Turnip slot 6, GPU MHz-busy | 180 | 194 | 182 |
+| Turnip slot 6, fence wait ms | 10.2 | 11.1 | 10.3 |
+| Turnip slot 7, GPU MHz-busy | 310 | 316 | 309 (2 runs) |
+| Turnip slot 7, NV2A thread ms | 10.21 | 9.85 | 9.94 (2 runs) |
+| Turnip slot 7, mean frame ms | 35.4 | 35.1 | 35.6 (2 runs) |
+| stock slot 7, GPU MHz-busy | - | 324 | 321 |
+| stock slot 7, NV2A thread ms | - | 12.53 | 12.87 |
+| stock slot 6, GPU MHz-busy | - | 224 | 225 |
+
+One slot 7 run was dropped: the fight had gone differently (6.5 ms NV2A). The
+slot 7 frame-time loss in the table above did not repeat, so it was noise. The
+stock driver's GPU rise against main is not from this commit. Why Turnip works
+harder on slot 6 is not known (a guess: it picks tiled or direct rendering per
+pass, and the merged passes land on the other side).

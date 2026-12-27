@@ -407,6 +407,9 @@ static void render_display(NV2AState *d, SurfaceBinding *surface)
     glColorMask(true, true, true, true);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_BLEND);
+#if !defined(__ANDROID__) && !defined(ANDROID)
+    glDisable(GL_COLOR_LOGIC_OP);
+#endif
     glDisable(GL_STENCIL_TEST);
     glDisable(GL_CULL_FACE);
     glDisable(GL_DEPTH_TEST);
@@ -455,6 +458,7 @@ void pgraph_gl_sync(NV2AState *d)
     }
 #endif
     if (surface == NULL || !surface->color || !surface->width || !surface->height) {
+        qatomic_set(&d->pgraph.sync_pending, false);
         qemu_event_set(&d->pgraph.sync_complete);
         return;
     }

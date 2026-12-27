@@ -577,6 +577,7 @@ void pgraph_vk_finish_module(ShaderModuleInfo *info, GByteArray *spirv,
     info->module = module;
     init_layout_from_spv(info);
     info->pending = false;
+    info->job = NULL;
 }
 
 static void finalize_uniform_layout(ShaderUniformLayout *layout)
