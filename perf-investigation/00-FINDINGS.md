@@ -6124,12 +6124,44 @@ field counter, two GL fixes). Baseline is batch 1 as kept.
 - Old save states load. Two-sided lighting and logic ops themselves were not
   exercised: no game in the library is known to need them.
 
-**Garbage on screen while shaders compile (older bug, not from the sync).**
-Loading Jade Empire's title-screen save with cold shaders shows missing
-scenery, then a bright green picture with pink bars for 1-5 frames at 15 fps
-sampling. The build without batch 2 does the same with an empty
-`files/shaders_vk` and no pipeline cache; with warm caches neither does. The
-sync brings it out because it changes shader hashes, so each game compiles
-again once. Background compilation skips draws whose shaders are not ready;
-suspected (not confirmed): a skipped full-screen pass leaves a render target
-holding stale memory, which a later pass then shows.
+**Garbage on screen while shaders compile (older bug, not from the sync): fixed.**
+Loading Jade Empire's title-screen save with cold shaders flashed bright green
+with pink bars. The build without batch 2 did it too; the sync brings it out
+because it changes shader hashes, so each game compiles again once.
+
+- **Cause:** a new surface starts with whatever guest memory held, and
+  background compilation skipped the draw that covers it. The skips were in
+  the glow chain (640x480 -> 320x240 -> 160x120 -> 80x60 twice), so stale
+  80x60 pixels were blown up over the screen.
+- **Fix:** a colour draw into a surface nothing has rendered to yet waits for
+  its shaders, which move to the front of the compile queue
+  (`color_rendered`, `wait_for_draw_compile`). Other draws are still skipped.
+- **Measured (one build, switch on/off):** green frames at 60 fps, off 1, 2,
+  22, 21, 23, 23; on 0 in all 6. The four long ones had the old build's caches,
+  as after an update; from empty caches the flash is only 1-2 frames.
+- **Cost, once per new shader:** 2-7 waits per boot + state load, 16-64 ms
+  each, plus one of ~130 ms at the Xbox boot picture. Warm speed unchanged
+  (slot 7: 35.6 35.7 34.8 before, 35.6 35.4 35.0 after).
+- **Left alone:** a surface rendered once and kept can still lose a skipped
+  draw that is not its first.
+
+**Batch 3** (04ff7fb4a7, RCP/RCC round towards zero, upstream #1096). As
+written it does nothing useful here. A compute probe ran the shader's function
+on 2^20 values, compared with the truncated 1/x:
+
+| Adreno 740, Turnip and stock alike | exact | 1 ulp high |
+|---|---|---|
+| plain 1/x | 510,356 | 538,220 |
+| upstream fix | 518,100 | 530,476 |
+| integer version (ours) | 1,048,576 | 0 |
+
+The fix reads the sign of `fma(r, src, -1)`, but `fma` is not fused on this GPU
+(0 of 2^20 results match a fused one, all match an unfused one), so r * src
+rounds to exactly 1. We multiply the 24-bit significands instead and take the
+sign of the low 32 bits. **The same applies to the fma-based cross products in
+geom.c and psh.c: they do not get the extra precision they were written for.**
+Not measured what that costs.
+
+Speed: slot 7 mean ms, before 36.1 35.7 36.3, after 36.3 36.6 36.5 35.2; slots
+5, 6 and 1 unchanged. Pictures match; OpenGL and the stock driver work. No game
+that the rounding visibly fixes was tested.
