@@ -6230,7 +6230,7 @@ pass, and the merged passes land on the other side).
 ## DD. FEX REVIEWED AGAIN; SSE FLOATS STILL GO THROUGH C HELPERS (2026-12-26)
 
 Read FEX 48d71752e..1a5f14aa0 (306 commits, 2026-09-20 to 12-23). Analysis
-only: nothing below has been built.
+only, except the multiply-by-zero fix.
 
 **Lead: SSE arithmetic.** FEX emits native NEON for it; we call a C helper per
 instruction (`gen_fp_sse` -> `helper_mulps_xmm` etc. -> softfloat's hardfloat
@@ -6268,13 +6268,31 @@ in generated code. Halo 2, JSRF and Jade were at menus or title screens at
 full speed; their gameplay is not profiled, and that is what would change the
 verdict.
 
-**Small lead found on the way: multiplying by zero takes the slow path.**
-`f32_addsubmul_post` only skips softfloat when BOTH inputs are zero, so
-0 x normal computes the result natively and then again in `soft_f32_mul`
-(0.7% of the vCPU in Halo CE, 2.1% in JSRF). The product is an exact signed
-zero with no flags raised, so for mul either input being zero should be
-enough. How many of the slow calls are zeros (not denormals, or a cleared
-inexact flag) has not been counted. Not built.
+**Fixed on the way: multiplying by zero took the slow path.**
+`f32_addsubmul_post` only skipped softfloat when BOTH inputs were zero, so
+0 x normal was computed natively and then again in `soft_f32_mul`. A product
+with a zero input is an exact signed zero and raises no flags, so multiply now
+has its own check (`f32_mul_post`, `f64_mul_post`): either zero is enough.
+Upstream xemu (dc10b4cea9) has the same slow path.
+
+- Correctness, on the Thor, old object against new, result and float_status:
+  every float32 x 0 and -0 x every float32, plus special and random values
+  for both sizes in all 32 combinations of rounding, FTZ, DAZ and inexact:
+  9.17 billion comparisons, 0 differences.
+- Speed, X3 core, dependent calls: normal x 0 6.1 -> 4.0-4.3 ns, normal x
+  normal 4.1 -> 4.0 ns.
+- Share of vCPU cycles, one 12 s profile each:
+
+| scene | `soft_f32_mul` | with `float32_mul` |
+|---|---|---|
+| Halo CE slot 7 | 0.72% -> 0.00% | 1.9% -> 1.1% |
+| JSRF title | 2.11% -> 0.02% | 5.0% -> 3.0% |
+| Jade Empire title | 1.55% -> 0.00% | 6.2% -> 5.1% |
+
+So practically every slow multiply was a zero. Frame time was not A/B tested:
+the expected gain (0.7% in Halo) is below what the harness resolves.
+`float32_mul` no longer matches its PGO profile (hash mismatch); the code
+generated without it is as tight, so this alone needs no re-profile.
 
 If the SSE work is picked up:
 1. Cheap step: the XMM helpers are plain `DEF_HELPER_n`, so TCG syncs and
