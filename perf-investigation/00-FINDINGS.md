@@ -6107,3 +6107,29 @@ Also seen: the first stock-driver run after Turnip logged 85 "Shader
 compilation failed" lines from AdrenoVK, later runs 0-1. Probably harmless:
 with background compilation, pipelines are first requested with
 FAIL_ON_PIPELINE_COMPILE_REQUIRED, and a cold cache refuses them all.
+
+**Batch 2** (11 fixes: point sprites, SET_POINT_SIZE, two-sided lighting, logic
+ops, vsh constants on a context switch, degenerate triangles and lines, Conexant
+field counter, two GL fixes). Baseline is batch 1 as kept.
+
+- Speed (Turnip, 360 frames): slot 7 mean ms, old 35.1 35.2 35.2 36.5 35.7, new
+  35.3 36.3 35.9 35.4 35.7 35.6: within the noise. The first four runs alone
+  looked like +0.9 ms. Slots 6 and 1 unchanged at 33.5. NV2A CPU, render passes
+  and GPU busy unchanged.
+- `debug.xemu.shader_dirty=2`: 0 missed, 2 windows each in Halo slot 7 and Jade
+  Empire. The mode is read every ~10 s and applies to the NEXT window, so a run
+  under ~20 s prints only "mode 1" and proves nothing.
+- Stock driver and OpenGL render slot 7 correctly. OpenGL runs it at 5 fps, on
+  the old build too.
+- Old save states load. Two-sided lighting and logic ops themselves were not
+  exercised: no game in the library is known to need them.
+
+**Garbage on screen while shaders compile (older bug, not from the sync).**
+Loading Jade Empire's title-screen save with cold shaders shows missing
+scenery, then a bright green picture with pink bars for 1-5 frames at 15 fps
+sampling. The build without batch 2 does the same with an empty
+`files/shaders_vk` and no pipeline cache; with warm caches neither does. The
+sync brings it out because it changes shader hashes, so each game compiles
+again once. Background compilation skips draws whose shaders are not ready;
+suspected (not confirmed): a skipped full-screen pass leaves a render target
+holding stale memory, which a later pass then shows.
