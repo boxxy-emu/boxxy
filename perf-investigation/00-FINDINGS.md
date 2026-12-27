@@ -6060,3 +6060,49 @@ thread: grid 8-50 ms per section, ground 0-20 ms per floor change.  Checked on
 the Thor: slots 1, 2, 5, 6, 7, 8; jumping in slot 1 (no recomputing, only the
 marker moves); dropping a storey in slot 7.  Not checked: The Library's
 overlapping floors, lifts, light bridges, flying.
+
+## DC. UPSTREAM SYNC DECEMBER, BATCH 1: HALF THE RENDER PASSES, AND ONE CHANGE LEFT OUT (2026-12-26)
+
+Upstream reviewed from dc10b4cea9 to ed6d226282 (46 commits, 18 touch
+emulation). Batch 1, cherry-picked: compute workgroup size loop (6ddf77b697),
+occlusion queries inside the render pass (2ec8a5f240), uniforms in one memcpy
+(9896f073e7).
+
+Cross-build runs in the order old, new, new, old; 360 frames each, 3x scale,
+all four changes in "new" (including the one dropped below). Counters from a
+temporary line in `nv2a_profile_dump_history`, per frame over 300 frames:
+
+| Turnip 26.3.0-R3 | render passes | queries | NV2A CPU ms | fence wait ms | GPU MHz-busy |
+|---|---|---|---|---|---|
+| slot 5 | 80 -> 63 | 17 | 9.8 -> 9.9 | 18.2 -> 18.8 | 302 -> 300 |
+| slot 6 (pause menu) | 19 -> 7 | 11 | 4.08 -> 3.95 | 10.2 -> 9.9 | 180 -> 170 |
+| slot 7 | 70 -> 35 | 35 | 9.9 -> 9.5 | 20.7 -> 20.4 | 317 -> 302 |
+
+Frame rate unchanged on Turnip (33.5 ms; slot 7 ~35 ms, slow frames 21/36 old,
+26/24 new). Not measured: Halo's opening level, where upstream saw 264 -> 28
+render passes; no save there.
+
+**Left out: b0b59025ef "Flush pending reports before report context changes".**
+It adds a `pgraph_vk_finish` (submit + fence wait) at every
+SET_CONTEXT_DMA_REPORT and BACK_END_WRITE_SEMAPHORE_RELEASE with reports
+pending: one more per frame in Halo. On the Thor's stock Adreno driver that
+costs frame rate (slot 7, measured pass after a discarded or equal warm-up):
+
+| build | mean frame ms | frames > 50 ms of 359 |
+|---|---|---|
+| old | 47.6 46.9 47.4 47.2 | 260 254 258 274 |
+| batch 1 with it | 48.7 48.9 49.0 49.0 | 307 317 316 317 |
+| batch 1 without it | 47.4 47.1 | 273 266 |
+
+It fixes upstream #3232 (reports written through a later report DMA context),
+found by nxdk_pgraph_tests; no game is named there.
+
+**Cheaper fix if a game needs it (idea, not built):** store `pg->dma_report` in
+each QueryReport when it is queued and write the result through that, so a
+context change needs no flush. That does not cover the semaphore case (a game
+that expects its reports in memory once it sees the semaphore); for that,
+flush at a semaphore release only for titles that need it.
+
+Also seen: the first stock-driver run after Turnip logged 85 "Shader
+compilation failed" lines from AdrenoVK, later runs 0-1. Cause not confirmed
+(suspected: the pipeline cache left by the other driver).
