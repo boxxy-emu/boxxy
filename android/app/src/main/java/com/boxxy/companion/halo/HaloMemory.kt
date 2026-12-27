@@ -284,6 +284,27 @@ class HaloLive {
         return b.get(name.length).toInt() == 0 && b.getInt(0x28) == SIGNATURE
     }
 
+    /**
+     * The player profile in use, null until the player has picked one.  It is
+     * in the game's own data, which is not at a fixed physical address: this
+     * goes through the page tables.
+     */
+    internal fun profile(): HaloProfile? {
+        val pde = GuestRam.read(PAGE_DIRECTORY + (PROFILE shr 22) * 4, 4)?.let { u32(it, 0) } ?: return null
+        if (pde and 0x81L != 1L) return null                        // there, and not one large page
+        val pte = GuestRam.read((pde and 0xFFFFF000L) + ((PROFILE shr 12) and 1023) * 4, 4)?.let { u32(it, 0) } ?: return null
+        if (pte and 1L == 0L) return null
+        val p = GuestRam.read((pte and 0xFFFFF000L) + (PROFILE and 0xFFF), 0x30) ?: return null
+        if (u32(p, 0) and 0x80000000L == 0L) return null            // none loaded
+        val name = StringBuilder()
+        for (i in 0 until 12) { val c = p.getShort(4 + 2 * i).toInt().toChar(); if (c == '\u0000') break; name.append(c) }
+        if (name.isEmpty() || name.length > 11 || name.any { it < ' ' }) return null
+        val levels = List(LEVEL_COUNT) { p.get(0x20 + it).toInt() and 0xFF }
+        val last = u16(p, 0x2A)
+        if (levels.any { it > 0x1F } || last >= LEVEL_COUNT) return null
+        return HaloProfile(name.toString(), levels.map { it != 0 }, last)
+    }
+
     private fun speed(o: ByteBuffer): Float? {
         val x = o.getFloat(VELOCITY); val y = o.getFloat(VELOCITY + 4); val z = o.getFloat(VELOCITY + 8)
         return (sqrt(x * x + y * y + z * z) * TICKS).takeIf { it < 1000f }      // false for NaN too
@@ -333,6 +354,12 @@ class HaloLive {
 
     companion object {
         const val TAG_INDEX = 0x3A6000L
+        /** Virtual: a handle (its top bit set with a profile loaded), the name
+         *  (UTF-16, 11 characters at most) at +4, a byte per campaign level at
+         *  +0x20, not 0 once finished, and the last level's number at +0x2A. */
+        private const val PROFILE = 0x2E3420L
+        private const val PAGE_DIRECTORY = 0xF000L
+        const val LEVEL_COUNT = 10
         const val PLAYERS_HDR = 0x213C50L
         const val OBJECT_HDR = 0xB9370L
         /** The waypoint table, and the pointer to the current objective, both in

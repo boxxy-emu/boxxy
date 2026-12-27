@@ -64,7 +64,11 @@ class HaloCompanion(private val context: Context) : GameCompanion {
     /** In a vehicle: its speed, and in one that flies the height above what is below; "" otherwise. */
     private val speed = mutableStateOf("")
     private val altitude = mutableStateOf("")
-    private val status = mutableStateOf("Waiting for Halo to load a level")
+    private val status = mutableStateOf("")
+    /** Outside a level: [HaloIdle] instead of the map. */
+    private val idle = mutableStateOf(true)
+    private val profileStore = ProfileStore(java.io.File(context.filesDir, "companion/halo_profile"))
+    private val profile = mutableStateOf<HaloProfile?>(null)
     private val askClear = mutableStateOf(false)
     private val store = RevealStore(java.io.File(context.filesDir, "companion/halo"))
     /** A clear asked for from the UI, done on the map thread: [CLEAR_AREA] or [CLEAR_ALL]. */
@@ -119,6 +123,9 @@ class HaloCompanion(private val context: Context) : GameCompanion {
         val trail = ArrayDeque<FloatArray>()
         var trailKey: String? = null
         var key: String? = null
+        var known = profileStore.load()
+        main.post { profile.value = known }
+        var profileAt = 0L
         try { while (running) {
             try {
                 when (clearRequest) {
@@ -127,8 +134,17 @@ class HaloCompanion(private val context: Context) : GameCompanion {
                 }
                 if (clearRequest != 0) { clearRequest = 0; model.scene = null; lastPos = null }
                 val snap = live.tick()
+                if (snap != null && System.currentTimeMillis() - profileAt > 1000) {
+                    profileAt = System.currentTimeMillis()
+                    val p = live.profile()
+                    if (p != null && p != known) {
+                        known = p; profileStore.save(p)
+                        main.post { profile.value = p }
+                        Log.i(TAG, "profile: ${p.done.count { it }} levels finished, last ${p.last}")
+                    }
+                }
                 if (snap == null) {
-                    post("", "", "Waiting for Halo to load a level")
+                    post("", "", "", away = true)
                 } else {
                     val ref = snap.section
                     if (ref != null && (section == null || section.ref != ref)) {
@@ -146,9 +162,9 @@ class HaloCompanion(private val context: Context) : GameCompanion {
                     val sec = section?.takeIf { ref != null && it.ref == ref && it.tris > 0 }
                     if (snap.map == "ui") {                      // the main menu is a level too, with nothing in it
                         model.scene = null; model.changed()
-                        post("", "", "Waiting for a level")
+                        post("", "", "", away = true)
                     } else if (sec == null) {
-                        post(levelName(snap.map), "", if (ref == null) "Loading…" else "No map for this area")
+                        post(levelName(snap.map), "", if (ref == null) "" else "No map for this area", away = ref == null)
                     } else {
                         key = "${snap.map}/${sec.ref.name}"
                         val r = reveal(key, sec)
@@ -241,11 +257,12 @@ class HaloCompanion(private val context: Context) : GameCompanion {
     }
 
     private fun post(l: String, a: String, s: String, o: String = "", d: String = "",
-                     v: String = "", h: String = "") {
+                     v: String = "", h: String = "", away: Boolean = false) {
         if (level.value == l && area.value == a && status.value == s &&
-            objective.value == o && distance.value == d && speed.value == v && altitude.value == h) return
+            objective.value == o && distance.value == d && speed.value == v && altitude.value == h &&
+            idle.value == away) return
         main.post { level.value = l; area.value = a; status.value = s; objective.value = o; distance.value = d
-                    speed.value = v; altitude.value = h }
+                    speed.value = v; altitude.value = h; idle.value = away }
     }
 
     private fun revealRoomGround(sec: HaloSection, r: Reveal, c: Int) {
@@ -321,21 +338,23 @@ class HaloCompanion(private val context: Context) : GameCompanion {
         val cyan = Color(0xFF4FD8FF)
         Column(Modifier.fillMaxSize()) {
             // Halo's HUD look: thin cyan frame, spaced capitals.
-            Row(verticalAlignment = Alignment.Bottom, modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
+            if (level.value.isNotEmpty()) Row(verticalAlignment = Alignment.Bottom, modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
                 /* The level only: the section's name ("1", "Interior A") is
                  * Bungie's internal one and meant nothing to a player.  It is
                  * still tracked, for "clear this area". */
                 Text(level.value.uppercase(), style = HUD.copy(fontSize = 17.sp, color = cyan),
                      modifier = Modifier.weight(1f))
-                if (distance.value.isNotEmpty()) {
-                    Text("\u25C6 " + distance.value, style = HUD.copy(fontSize = 15.sp, color = Color(0xFFFF9466)))
+                if (objective.value.isEmpty()) Distance(Modifier)
+            }
+            // The waypoint is where the objective is: its distance goes on that line.
+            if (objective.value.isNotEmpty()) {
+                Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = 3.dp)) {
+                    Text(objective.value, style = HUD.copy(fontSize = 14.sp, letterSpacing = 0.5.sp, color = Color(0xFFDCEFF7)),
+                         modifier = Modifier.weight(1f).alignByBaseline())
+                    Distance(Modifier.padding(start = 12.dp).alignByBaseline())
                 }
             }
-            if (objective.value.isNotEmpty()) {
-                Text(objective.value, style = HUD.copy(fontSize = 14.sp, letterSpacing = 0.5.sp, color = Color(0xFFDCEFF7)),
-                     modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = 3.dp))
-            }
-            Spacer(Modifier.height(6.dp))
+            if (level.value.isNotEmpty()) Spacer(Modifier.height(6.dp))
             val shape = RoundedCornerShape(6.dp)
             Box(Modifier.weight(1f).fillMaxWidth().clip(shape)
                     .border(BorderStroke(1.dp, cyan.copy(alpha = 0.45f)), shape)
@@ -349,9 +368,16 @@ class HaloCompanion(private val context: Context) : GameCompanion {
                     Text(status.value, style = HUD.copy(fontSize = 13.sp, color = cyan.copy(alpha = 0.8f)),
                          modifier = Modifier.align(Alignment.Center))
                 }
+                if (idle.value) HaloIdle(profile.value, LEVELS.values.toList(), HUD, cyan)
                 if (askClear.value) ClearPrompt(cyan)
             }
         }
+    }
+
+    @Composable
+    private fun Distance(modifier: Modifier) {
+        if (distance.value.isNotEmpty())
+            Text("\u25C6 " + distance.value, style = HUD.copy(fontSize = 15.sp, color = Color(0xFFFF9466)), modifier = modifier)
     }
 
     @Composable

@@ -58,6 +58,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -120,7 +123,7 @@ import kotlinx.coroutines.launch
  *    each event either to the guest or to panel navigation, depending on
  *    [BottomPanelState.controllerHere].  Handing it over pauses the game (the
  *    player is not driving it anyway); handing it back restores the pause
- *    state it had.  Tabs change by touch only.
+ *    state it had.  A tap on a tile hands it over; changing tab does not.
  */
 
 /** One tick of the numbers the top-screen performance overlay shows. */
@@ -181,6 +184,8 @@ class BottomPanelState {
      *  controller is used here (a tap that hands it over must not light up
      *  whatever tile the highlight happens to rest on). */
     val touchMode = mutableStateOf(false)
+    /** Where the tab bar ends, in the window: touches down to here only change tab. */
+    var tabBarBottom = 0f
     /** Controller highlight, an index into the current screen's tiles. */
     val focus = mutableIntStateOf(0)
     val paused = mutableStateOf(false)
@@ -303,6 +308,9 @@ interface BottomPanelActions {
     /** Any touch on the panel.  True when it only woke the panel, in which
      *  case the gesture is swallowed rather than pressing whatever is under it. */
     fun onPanelTouched(): Boolean
+    /** A tap on the panel below the tab bar, just before what it hits is
+     *  pressed: the controller goes to the panel.  Not a swipe to another tab. */
+    fun onPanelTapped()
     /** From the exit confirmation: leave, or go back to the Quick tab. */
     fun onConfirmExit(exit: Boolean)
 }
@@ -363,15 +371,30 @@ class BottomScreenPresentation(
     /* A touch that wakes the panel is eaten whole, DOWN through UP, so the
      * tile under the finger is not pressed by the same touch. */
     private var swallowing = false
+    /* The touch so far is a tap below the tab bar. */
+    private var tap = false
+    private var downX = 0f
+    private var downY = 0f
+    private val slop = android.view.ViewConfiguration.get(activity).scaledTouchSlop
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             swallowing = actions.onPanelTouched()
+            tap = !swallowing && event.y > state.tabBarBottom
+            downX = event.x; downY = event.y
+            /* Rearranging, a drag is not a swipe to another tab either. */
+            if (tap && state.editing.value) actions.onPanelTapped()
         }
         if (swallowing) {
             if (event.actionMasked == MotionEvent.ACTION_UP ||
                 event.actionMasked == MotionEvent.ACTION_CANCEL) swallowing = false
             return true
+        }
+        when (event.actionMasked) {
+            MotionEvent.ACTION_MOVE ->
+                if (kotlin.math.hypot(event.x - downX, event.y - downY) > slop) tap = false
+            MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> tap = false
+            MotionEvent.ACTION_UP -> if (tap) actions.onPanelTapped()
         }
         return super.dispatchTouchEvent(event)
     }
@@ -397,20 +420,28 @@ private fun BottomPanel(state: BottomPanelState, actions: BottomPanelActions) {
     val tabs = state.tabs()
     val current = state.screen.value.tab
     val pager = rememberPagerState(initialPage = tabs.indexOf(current).coerceAtLeast(0)) { tabs.size }
-    val scope = rememberCoroutineScope()
 
-    /* Keep the pager and the panel state in step both ways: a swipe that
-     * settles on another page selects that tab, and a tab opened by code
-     * (the MENU pill, Back) scrolls the pager there. */
+    /* The panel state says which tab is open -- a tap, the bumpers and code
+     * all set it -- and the pager slides there.  Only a swipe goes the other
+     * way, selecting the tab it settles on: taken from any slide, a page
+     * passed on the way was selected too, and the two chased each other. */
+    val dragged by pager.interactionSource.collectIsDraggedAsState()
+    var swiped by remember { mutableStateOf(false) }
+    LaunchedEffect(dragged) { if (dragged) swiped = true }
     LaunchedEffect(pager.settledPage) {
         val settled = tabs.getOrNull(pager.settledPage) ?: return@LaunchedEffect
-        if (settled != state.screen.value.tab) actions.onSelectTab(settled)
+        if (swiped && settled != state.screen.value.tab) actions.onSelectTab(settled)
     }
     LaunchedEffect(current) {
+        swiped = false
         val i = tabs.indexOf(current)
-        if (i >= 0 && pager.currentPage != i) pager.animateScrollToPage(i)
+        /* Also when it is the nearest page already: a slide this one cut
+         * short may have stopped between two. */
+        if (i >= 0 && (pager.currentPage != i || pager.currentPageOffsetFraction != 0f)) pager.animateScrollToPage(i)
     }
-    val onCompanion = tabs.getOrNull(pager.currentPage) == BottomPanelState.Tab.COMPANION
+    /* Where a slide or swipe is heading, so the rest changes with the tab, not after it. */
+    val shown = if (dragged || swiped) pager.targetPage else tabs.indexOf(current).coerceAtLeast(0)
+    val onCompanion = tabs.getOrNull(shown) == BottomPanelState.Tab.COMPANION
 
     val dim = state.sleep.value == BottomPanelState.Sleep.DIM
     val here = state.controllerHere.value
@@ -429,15 +460,16 @@ private fun BottomPanel(state: BottomPanelState, actions: BottomPanelActions) {
             if (state.editing.value) {
                 EditHeader(state, actions)
             } else TabRow(
-                selectedTabIndex = pager.currentPage,
+                selectedTabIndex = shown,
                 containerColor = scheme.background,
-                modifier = Modifier.padding(top = 4.dp),
+                modifier = Modifier.padding(top = 4.dp)
+                    .onGloballyPositioned { state.tabBarBottom = it.boundsInWindow().bottom },
             ) {
                 tabs.forEachIndexed { i, t ->
                     val companion = state.companion.value
                     Tab(
-                        selected = pager.currentPage == i,
-                        onClick = { scope.launch { pager.animateScrollToPage(i) } },
+                        selected = shown == i,
+                        onClick = { if (t != state.screen.value.tab) actions.onSelectTab(t) },
                         icon = {
                             Icon(
                                 painterResource(if (t == BottomPanelState.Tab.COMPANION && companion != null)
@@ -454,8 +486,9 @@ private fun BottomPanel(state: BottomPanelState, actions: BottomPanelActions) {
 
             HorizontalPager(
                 state = pager,
-                /* A drag moves a tile in the editor, and turns the companion's map. */
-                userScrollEnabled = !state.editing.value && !onCompanion,
+                /* A drag moves a tile in the editor, and turns the companion's map.
+                 * By the open tab, not [shown]: that would end a swipe on its way there. */
+                userScrollEnabled = !state.editing.value && current != BottomPanelState.Tab.COMPANION,
                 verticalAlignment = Alignment.Top,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             ) { page ->
@@ -481,10 +514,12 @@ private fun BottomPanel(state: BottomPanelState, actions: BottomPanelActions) {
                 }
             }
 
-            StatusLine(state, hidden = state.editing.value || onCompanion)
+            /* The companion has no status line: about half its space, for the hints' margin. */
+            if (onCompanion) Spacer(Modifier.height(9.dp))
+            else StatusLine(state, hidden = state.editing.value)
             if (here) {
                 ControllerHints(state)
-            } else if (tabs.getOrNull(pager.currentPage) == BottomPanelState.Tab.QUICK && !state.editing.value) {
+            } else if (tabs.getOrNull(shown) == BottomPanelState.Tab.QUICK && !state.editing.value) {
                 /* The Performance tab shows all of it; elsewhere, the summary. */
                 Text(
                     state.stats.value,
