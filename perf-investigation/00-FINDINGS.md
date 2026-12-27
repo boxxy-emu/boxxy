@@ -6187,3 +6187,21 @@ Old profile (Oct 29) against new on the same source, order o n n o o n:
 
 NV2A thread 1-2% better in Halo, the same sign in all three slots; the rest is
 within the noise.
+
+**Whole branch against main, directly: slightly slower.** Main (acb886bcec)
+against the finished branch, both with counters, order o n n o o n after a
+warm-up of each, means of 3 runs:
+
+| | render passes | GPU MHz-busy | fence wait ms | NV2A thread ms | vCPU ms | mean frame ms |
+|---|---|---|---|---|---|---|
+| Turnip slot 7 | 70 -> 35 | 308 -> 311 | 20.3 -> 20.7 | 9.92 -> 9.63 | 27.1 -> 27.2 | 34.9 -> 35.4 |
+| Turnip slot 5 | 80 -> 63 | 298 -> 298 | 18.3 -> 18.4 | 10.09 -> 9.87 | 25.7 -> 25.9 | 33.6 -> 33.5 |
+| Turnip slot 6 | 19 -> 7 | 180 -> 194 | 10.3 -> 11.1 | 4.06 -> 4.02 | 9.8 -> 10.1 | 33.5 -> 33.5 |
+| stock slot 7 | 67 -> 34 | 311 -> 324 | 25.1 -> 26.4 | 12.97 -> 12.45 | 33.2 -> 34.0 | 47.6 -> 48.0 |
+
+Slot 7 runs, Turnip: old 35.3 34.6 34.9, new 35.5 35.2 35.6. The NV2A thread
+does less; the GPU does more. Slot 6 is the clear case (+8%, no overlap), and
+batch 1 as kept already showed it: 189-191 MHz-busy as the batch 2 baseline,
+against 170 with the report flush. So the batch 1 table above, measured with
+the flush, does not describe what was kept. Suspect, not isolated: queries
+inside the render pass (2ec8a5f240) without the flush.
