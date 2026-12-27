@@ -141,6 +141,9 @@ void xemu_android_vm_pause(void)
         vm_stop(RUN_STATE_PAUSED);
     }
     bql_unlock();
+    /* The game may be left, or the app killed, from here. */
+    extern void pgraph_vk_pipeline_cache_flush(bool leaving);
+    pgraph_vk_pipeline_cache_flush(false);
 }
 
 void xemu_android_vm_resume(void)
@@ -200,6 +203,43 @@ static bool present_per_frame(void)
                v[0] == '0');
     }
     return on;
+}
+
+/*
+ * A loaded state had mods put in or taken out: the frames it was already
+ * making were set up without that, so the screen keeps its last picture until
+ * they have passed.  The time limit is for a game that is not drawing.
+ */
+#define LOAD_HOLD_FLIPS 2
+#define LOAD_HOLD_MS 500
+static int64_t s_load_hold_until_ms;        /* 0: not holding */
+static unsigned int s_load_hold_flips;      /* g_nv2a_flips at the load */
+
+static void load_hold_start(void)
+{
+    extern volatile unsigned int g_nv2a_flips;
+    s_load_hold_flips = g_nv2a_flips;
+    qatomic_store_release(&s_load_hold_until_ms,
+                          qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + LOAD_HOLD_MS);
+}
+
+static bool load_hold_active(unsigned int flips)
+{
+    int64_t until = qatomic_load_acquire(&s_load_hold_until_ms);
+    if (until == 0) {
+        return false;
+    }
+    if (!runstate_is_running()) {       /* loaded while paused */
+        qatomic_set(&s_load_hold_until_ms,
+                    qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + LOAD_HOLD_MS);
+        return true;
+    }
+    if (flips - s_load_hold_flips > LOAD_HOLD_FLIPS ||
+        qemu_clock_get_ms(QEMU_CLOCK_REALTIME) >= until) {
+        qatomic_set(&s_load_hold_until_ms, 0);
+        return false;
+    }
+    return true;
 }
 
 /* C5 render-loop probe: frame_time of a frame taken this iteration, or -1. */
@@ -666,6 +706,13 @@ static void main_thread_bh(void *opaque)
               (long long)(qemu_clock_get_ms(QEMU_CLOCK_REALTIME) - lt0),
               g_main_req.ok);
         if (g_main_req.ok) {
+            /* The state brought back the game's code as it was: mods go in
+             * (or out) before it runs, or it would show without them until
+             * the app's next check. */
+            extern bool xemu_android_mods_after_load(void);
+            if (xemu_android_mods_after_load()) {
+                load_hold_start();
+            }
             if (was_running) {
                 vm_start();
             }
@@ -815,6 +862,8 @@ void xemu_android_flush_block_devices(void)
     extern void pgraph_vk_prepare_leaving(void);
     pgraph_vk_prepare_leaving();
     dispatch_main_op(MAIN_OP_FLUSH, NULL);
+    extern void pgraph_vk_pipeline_cache_flush(bool leaving);
+    pgraph_vk_pipeline_cache_flush(true);
 }
 
 /*
@@ -3682,6 +3731,9 @@ static void gl_render_frame(struct xemu_console *scon)
         if (s_overlay_video) {
             new_frame = true;
         }
+    }
+    if (load_hold_active(cur_flips)) {
+        goto skip_render;
     }
     if (s_last_tex != 0 && !new_frame) {
         tex = s_last_tex;

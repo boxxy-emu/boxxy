@@ -178,6 +178,7 @@ static struct {
     QemuCond cond;
     int left;
     int compiled_modules, compiled_pipelines;
+    int saved;                      /* the cache file has those pipelines */
 } P;
 
 /* surface_scale: the one the game will run at. */
@@ -205,6 +206,12 @@ void pgraph_vk_prepare_leaving(void)
         g_autofree char *guard = g_strdup_printf("%s.running", P.path);
         unlink(guard);
     }
+}
+
+/* Pipelines were compiled that are not in the cache file yet. */
+bool pgraph_vk_prepare_unsaved(void)
+{
+    return qatomic_read(&P.compiled_pipelines) > 0 && !qatomic_read(&P.saved);
 }
 
 /* ---- Text form ---------------------------------------------------------- */
@@ -700,6 +707,7 @@ static void *prepare_thread(void *opaque)
     if (!qatomic_read(&P.cancel)) {
         if (P.compiled_pipelines) {
             pgraph_vk_save_pipeline_cache_now(r);
+            qatomic_set(&P.saved, true);
         }
         write_stamp(stamp, count);
     }

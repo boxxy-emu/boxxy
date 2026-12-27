@@ -1,3 +1,4 @@
+#include <vector>
 #include <jni.h>
 #include <android/native_window_jni.h>
 #include <android/log.h>
@@ -289,6 +290,47 @@ Java_com_boxxy_NativeInterface_patchGuest(JNIEnv *env, jclass clazz, jlong va, j
         env->SetByteArrayRegion(current, 0, len, (const jbyte *)cur);
     }
     return r;
+}
+
+/* The game's mods, for when a save state is loaded (xemu_android_set_mods).
+ * One element per patch; [original] and [patched] hold all their bytes, end
+ * to end. */
+JNIEXPORT void JNICALL
+Java_com_boxxy_NativeInterface_setMods(JNIEnv *env, jclass clazz, jintArray mod, jbooleanArray on,
+                                       jlongArray va, jintArray len, jbyteArray original,
+                                       jbyteArray patched) {
+    jsize n = env->GetArrayLength(va);
+    jsize total = env->GetArrayLength(original);
+    if (env->GetArrayLength(mod) != n || env->GetArrayLength(on) != n ||
+        env->GetArrayLength(len) != n || env->GetArrayLength(patched) != total) {
+        return;
+    }
+    std::vector<jint> mods(n), lens(n);
+    std::vector<jboolean> ons(n);
+    std::vector<jlong> vas(n);
+    std::vector<jbyte> from(total), to(total);
+    env->GetIntArrayRegion(mod, 0, n, mods.data());
+    env->GetIntArrayRegion(len, 0, n, lens.data());
+    env->GetBooleanArrayRegion(on, 0, n, ons.data());
+    env->GetLongArrayRegion(va, 0, n, vas.data());
+    env->GetByteArrayRegion(original, 0, total, from.data());
+    env->GetByteArrayRegion(patched, 0, total, to.data());
+
+    std::vector<XemuModPatch> patches(n);
+    jsize at = 0;
+    for (jsize i = 0; i < n; i++) {
+        if (lens[i] <= 0 || lens[i] > XEMU_PATCH_MAX || lens[i] > total - at) {
+            return;
+        }
+        patches[i].va = (uint64_t)vas[i];
+        patches[i].len = (uint32_t)lens[i];
+        patches[i].mod = mods[i];
+        patches[i].on = ons[i];
+        patches[i].original = (const uint8_t *)from.data() + at;
+        patches[i].patched = (const uint8_t *)to.data() + at;
+        at += lens[i];
+    }
+    xemu_android_set_mods(patches.data(), n);
 }
 
 /* Diagnostics (debuggable builds only): guest physical memory. */

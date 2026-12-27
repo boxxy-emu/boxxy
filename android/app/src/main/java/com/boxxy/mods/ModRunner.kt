@@ -16,6 +16,9 @@ import com.boxxy.NativeInterface
  * them back.  Patches come out in reverse order, so a jump into new code goes
  * before the code it jumps to.
  *
+ * Loading a save state does not wait for the next check: the native side has
+ * the same list ([sendMods]) and applies it before the console runs again.
+ *
  * Each check stops the emulated CPU between instructions for a moment (a few
  * microseconds); a mod has a handful of patches.
  */
@@ -44,9 +47,28 @@ class ModRunner(
         thread?.interrupt(); thread = null
     }
 
+    /** The native side's copy, which it applies as a save state is loaded:
+     *  sent again whenever a mod is switched on or off. */
+    private var sent: List<Boolean>? = null
+
+    private fun sendMods() {
+        val on = mods.map(wanted)
+        if (on == sent) return
+        val all = mods.flatMapIndexed { i, m -> m.patches.map { i to it } }
+        fun join(bytes: (Patch) -> ByteArray) =
+            java.io.ByteArrayOutputStream().apply { all.forEach { write(bytes(it.second)) } }.toByteArray()
+        NativeInterface.setMods(
+            IntArray(all.size) { all[it].first }, BooleanArray(all.size) { on[all[it].first] },
+            LongArray(all.size) { all[it].second.address },
+            IntArray(all.size) { all[it].second.patched.size },
+            join { it.original }, join { it.patched })
+        sent = on
+    }
+
     private fun loop() {
         while (running) {
             try {
+                sendMods()
                 for (m in mods) {
                     if (!wanted(m)) { takeOut(m); state.remove(m.id); continue }
                     val now = tick(m)
