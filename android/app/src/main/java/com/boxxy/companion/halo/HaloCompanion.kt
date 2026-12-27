@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.boxxy.R
 import com.boxxy.companion.GameCompanion
+import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -60,6 +61,9 @@ class HaloCompanion(private val context: Context) : GameCompanion {
     private val objective = mutableStateOf("")
     /** Distance to the nearest waypoint, as the game's HUD writes it. */
     private val distance = mutableStateOf("")
+    /** In a vehicle: its speed, and in one that flies the height above what is below; "" otherwise. */
+    private val speed = mutableStateOf("")
+    private val altitude = mutableStateOf("")
     private val status = mutableStateOf("Waiting for Halo to load a level")
     private val askClear = mutableStateOf(false)
     private val store = RevealStore(java.io.File(context.filesDir, "companion/halo"))
@@ -133,7 +137,7 @@ class HaloCompanion(private val context: Context) : GameCompanion {
                         Log.i(TAG, "section ${snap.map}/${ref.name}: " + (section?.let {
                             "${it.tris} faces, ${it.edges} edges, ${it.clusters} rooms" } ?: "did not parse") +
                             " in ${(System.nanoTime() - t0) / 1_000_000} ms")
-                        model.scene = null; model.ground = null
+                        model.scene = null; model.ground = null; model.under = null
                         lastPos = null
                         val t1 = System.nanoTime()
                         floors = section?.let { HaloFloors(it) }
@@ -156,7 +160,8 @@ class HaloCompanion(private val context: Context) : GameCompanion {
                             /* In flight there is no one ground to follow: over bridges and
                              * ledges it kept changing.  The map is cut at the flyer's height. */
                             val g = if (snap.flying) null else floors?.update(pos, System.currentTimeMillis())
-                            model.under = if (snap.flying) floors?.under(pos) else null
+                            // Over nothing at all, the last height stays.
+                            model.under = if (snap.flying) floors?.under(pos) ?: model.under else null
                             if (g !== model.ground) {
                                 model.ground = g
                                 Log.i(TAG, "ground from ${pos.joinToString { "%.1f".format(it) }}: " +
@@ -216,7 +221,10 @@ class HaloCompanion(private val context: Context) : GameCompanion {
                         if (rebuild || groundChanged || moved || markersChanged || waypointsChanged) { model.changed(); lastPos = pos?.copyOf() }
                         post(levelName(snap.map), areaName(snap.map, sec.ref.name),
                              if (pos == null) "No player right now" else "",
-                             snap.objective ?: "", waypointDistance(pos, snap.waypoints))
+                             snap.objective ?: "", waypointDistance(pos, snap.waypoints),
+                             snap.speed?.let { "${(it * METRES).roundToInt()} m/s" } ?: "",
+                             model.under?.takeIf { pos != null && snap.flying }
+                                 ?.let { "${max(0f, (pos!![2] - it) * METRES).roundToInt()} m" } ?: "")
                     }
                 }
                 saveDirty(force = false)
@@ -232,10 +240,12 @@ class HaloCompanion(private val context: Context) : GameCompanion {
         }
     }
 
-    private fun post(l: String, a: String, s: String, o: String = "", d: String = "") {
+    private fun post(l: String, a: String, s: String, o: String = "", d: String = "",
+                     v: String = "", h: String = "") {
         if (level.value == l && area.value == a && status.value == s &&
-            objective.value == o && distance.value == d) return
-        main.post { level.value = l; area.value = a; status.value = s; objective.value = o; distance.value = d }
+            objective.value == o && distance.value == d && speed.value == v && altitude.value == h) return
+        main.post { level.value = l; area.value = a; status.value = s; objective.value = o; distance.value = d
+                    speed.value = v; altitude.value = h }
     }
 
     private fun revealRoomGround(sec: HaloSection, r: Reveal, c: Int) {
@@ -331,12 +341,28 @@ class HaloCompanion(private val context: Context) : GameCompanion {
                     .border(BorderStroke(1.dp, cyan.copy(alpha = 0.45f)), shape)
                     .background(Color(0xFF04070D))) {
                 AndroidView(factory = { HaloMapView(it, model) }, modifier = Modifier.fillMaxSize())
+                Column(Modifier.align(Alignment.BottomStart).padding(10.dp)) {
+                    if (altitude.value.isNotEmpty()) Readout("ALT", altitude.value, cyan)
+                    if (speed.value.isNotEmpty()) Readout("SPD", speed.value, cyan)
+                }
                 if (status.value.isNotEmpty()) {
                     Text(status.value, style = HUD.copy(fontSize = 13.sp, color = cyan.copy(alpha = 0.8f)),
                          modifier = Modifier.align(Alignment.Center))
                 }
                 if (askClear.value) ClearPrompt(cyan)
             }
+        }
+    }
+
+    @Composable
+    private fun Readout(name: String, value: String, cyan: Color) {
+        Row {
+            Text(name, style = HUD.copy(fontSize = 12.sp, color = cyan.copy(alpha = 0.7f)),
+                 modifier = Modifier.width(38.dp).alignByBaseline())
+            // Figures of one width, so the numbers do not shake as they change.
+            Text(value, style = HUD.copy(fontSize = 13.sp, letterSpacing = 1.sp, color = Color(0xFFDCEFF7),
+                                         fontFeatureSettings = "tnum"),
+                 modifier = Modifier.alignByBaseline())
         }
     }
 
