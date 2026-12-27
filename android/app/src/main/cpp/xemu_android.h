@@ -143,6 +143,13 @@ void xemu_android_set_accurate_mem_ordering(bool enabled);
 void xemu_android_set_ldapr(bool enabled);
 void xemu_android_set_fast_boot(bool enabled);
 void xemu_android_set_async_shaders(bool enabled);
+/* Shader preparation (pgraph/vk/prepare.c); after the surface scale is set,
+ * before emulation starts. */
+void xemu_android_set_shader_recipes(const char *game, const char *build);
+/* -1 once the console has started, else 0..1000 through the preparation (0
+ * also when it is not known yet whether there is any). */
+int xemu_android_shader_prepare_progress(void);
+void xemu_android_skip_shader_prepare(void);
 void xemu_android_set_x87_rounding(bool enabled);
 void xemu_android_set_widescreen(bool enabled);
 bool xemu_android_widescreen_enabled(void);

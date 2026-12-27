@@ -197,6 +197,23 @@ Java_com_boxxy_NativeInterface_setAsyncShaders(JNIEnv *env, jclass clazz,
 }
 
 JNIEXPORT void JNICALL
+Java_com_boxxy_NativeInterface_setShaderRecipes(JNIEnv *env, jclass clazz,
+                                                jstring game, jstring build) {
+    xemu_android_set_shader_recipes(jstringToString(env, game).c_str(),
+                                    jstringToString(env, build).c_str());
+}
+
+JNIEXPORT jint JNICALL
+Java_com_boxxy_NativeInterface_getShaderPrepareProgress(JNIEnv *env, jclass clazz) {
+    return xemu_android_shader_prepare_progress();
+}
+
+JNIEXPORT void JNICALL
+Java_com_boxxy_NativeInterface_skipShaderPrepare(JNIEnv *env, jclass clazz) {
+    xemu_android_skip_shader_prepare();
+}
+
+JNIEXPORT void JNICALL
 Java_com_boxxy_NativeInterface_setWidescreen(JNIEnv *env, jclass clazz,
                                              jboolean enabled) {
     xemu_android_set_widescreen((bool)enabled);

@@ -109,6 +109,10 @@ const val EXTRA_RELAUNCH_WAIT_PID = "relaunch_wait_pid"
  */
 private const val AUTO_SAVE_MIN_PLAY_MS = 15_000L
 
+/** The "Preparing shaders" screen appears after this long, and only if about
+ *  as much again is still to come: a short one would just flash by. */
+private const val PREPARE_COVER_DELAY_MS = 700L
+
 /** How long "Compiling shaders" stays up after the last compile. */
 private const val SHADER_BADGE_HOLD_MS = 1000L
 
@@ -365,6 +369,57 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
             if (shaderBadge.visibility != v) shaderBadge.visibility = v
             fpsHandler.postDelayed(this, 100)
         }
+    }
+
+    // ── Preparing shaders ─────────────────────────────────────────────────────
+
+    /** Covers the screen while the console waits for its shaders. */
+    private var prepareCover: View? = null
+    private val prepareProgress = mutableFloatStateOf(0f)
+
+    /** Follows the preparation until the console starts.  Usually there is
+     *  nothing to do and it starts before the cover would appear. */
+    private val prepareRunnable = object : Runnable {
+        private var since = 0L
+        override fun run() {
+            val p = NativeInterface.getShaderPrepareProgress()
+            if (p < 0) {
+                prepareCover?.let { root.removeView(it) }
+                prepareCover = null
+                playingSinceMs = System.currentTimeMillis()
+                return
+            }
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (p > 0 && since == 0L) since = now
+            prepareProgress.floatValue = p / 1000f
+            val left = if (p > 0) (now - since) * (1000 - p) / p else 0
+            if (prepareCover == null && since != 0L &&
+                now - since >= PREPARE_COVER_DELAY_MS && left >= PREPARE_COVER_DELAY_MS) {
+                showPrepareCover()
+            }
+            root.postDelayed(this, 50)
+        }
+    }
+
+    private fun showPrepareCover() {
+        val cover = FrameLayout(this).apply {
+            isClickable = true
+            setBackgroundColor(Color.BLACK)
+        }
+        cover.addView(ComposeView(this).apply {
+            setContent {
+                XemuTheme {
+                    PreparingShaders(prepareProgress.floatValue) { NativeInterface.skipShaderPrepare() }
+                }
+            }
+        }, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER,
+        ))
+        root.addView(cover, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        prepareCover = cover
     }
 
     private fun placeShaderBadge() {
@@ -1162,6 +1217,16 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
             return true
         }
 
+        /* Skip is the only thing to press while shaders are prepared.  Back
+         * still leaves the game. */
+        if (prepareCover != null && event.keyCode != KeyEvent.KEYCODE_BACK) {
+            if (event.keyCode == KeyEvent.KEYCODE_BUTTON_A &&
+                event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                NativeInterface.skipShaderPrepare()
+            }
+            return true
+        }
+
         /* Guide/Home: the original Xbox pad had none, so unless the player mapped it to a
          * button it switches screens, as a console's guide button opens its system menu. */
         if (event.keyCode == KeyEvent.KEYCODE_BUTTON_MODE && mapping.getXboxButton(event.keyCode) == null) {
@@ -1786,6 +1851,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
              * early and retried.  Require the hub for 300 ms, since the port
              * is briefly re-bound during startup.
              */
+            while (NativeInterface.getShaderPrepareProgress() >= 0) Thread.sleep(20)
             val deadline = System.currentTimeMillis() + 20_000
             var readySince = 0L
             while (System.currentTimeMillis() < deadline) {
@@ -1884,7 +1950,14 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
             NativeInterface.setNetForward(installPort, 21)
         }
 
-        playingSinceMs = System.currentTimeMillis()
+        val installed = packageManager.getPackageInfo(packageName, 0)
+        NativeInterface.setSurfaceScale(gameInt("surface_scale", 1))   /* they depend on it */
+        NativeInterface.setShaderRecipes(
+            gameId, "${installed.longVersionCode}-${installed.lastUpdateTime}")
+        /* Also starts the play time: until the console runs there is nothing
+         * to save, and leaving must not replace the resume point. */
+        root.post(prepareRunnable)
+
         if (intent.getBooleanExtra(EXTRA_QUICK_RESUME, false)) {
             startQuickResume()
         }

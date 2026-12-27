@@ -104,10 +104,39 @@ bool xemu_is_main_thread(void)
  * resumeEmulation() when the app goes to background / foreground.
  * vm_stop/vm_start pause TCG, PFIFO, PGRAPH and all QEMU device threads,
  * which also drains the AAudio ring buffer to silence. */
+/*
+ * The console starts only once the renderer has prepared the game's shaders
+ * (g_pgraph_prepare_hold, pgraph/vk/prepare.c), and not while the app is in
+ * the background.  The main loop runs meanwhile, so leaving works as ever.
+ */
+#define VM_HOLD_POLL_MS 5
+extern int g_pgraph_prepare_hold;
+static QEMUTimer *g_vm_hold_timer;
+static bool g_vm_hold_paused;       /* BQL */
+static int g_vm_started;
+
+static void vm_hold_tick(void *opaque)
+{
+    if (qatomic_read(&g_pgraph_prepare_hold) || g_vm_hold_paused) {
+        timer_mod(g_vm_hold_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + VM_HOLD_POLL_MS);
+        return;
+    }
+    ALOGI("shaders ready, starting the console");
+    vm_start();
+    qatomic_set(&g_vm_started, 1);
+}
+
+bool xemu_android_vm_started(void)
+{
+    return qatomic_read(&g_vm_started);
+}
+
 void xemu_android_vm_pause(void)
 {
     if (!xemu_android_qemu_initialized()) return;
     bql_lock();
+    g_vm_hold_paused = true;
     if (runstate_is_running()) {
         vm_stop(RUN_STATE_PAUSED);
     }
@@ -118,6 +147,7 @@ void xemu_android_vm_resume(void)
 {
     if (!xemu_android_qemu_initialized()) return;
     bql_lock();
+    g_vm_hold_paused = false;
     if (runstate_check(RUN_STATE_PAUSED)) {
         vm_start();
     }
@@ -781,6 +811,9 @@ static bool dispatch_main_op(MainThreadOp op, const char *name)
  * qemu_in_main_thread(), so dispatch via BH like save/load state. */
 void xemu_android_flush_block_devices(void)
 {
+    /* Leaving in the middle of preparing shaders is not a crash. */
+    extern void pgraph_vk_prepare_leaving(void);
+    pgraph_vk_prepare_leaving();
     dispatch_main_op(MAIN_OP_FLUSH, NULL);
 }
 
@@ -4548,9 +4581,14 @@ static void *qemu_main(void *opaque)
     g_main_context_push_thread_default(ctx);
 #endif
     ALOGI("qemu_main thread starting (thread %ld)...", (long)qemu_get_thread_id());
+#if defined(__ANDROID__) || defined(ANDROID)
+    autostart = 0;      /* vm_hold_tick starts it */
+#endif
     qemu_init(gArgc, gArgv);
     ALOGI("qemu_main: qemu_init returned. Starting main loop...");
 #if defined(__ANDROID__) || defined(ANDROID)
+    g_vm_hold_timer = timer_new_ms(QEMU_CLOCK_REALTIME, vm_hold_tick, NULL);
+    vm_hold_tick(NULL);
     {
         /* Apply the debug.xemu.* CPU switches now, not only when a benchmark
          * starts, so a boot-time behaviour can be bisected with them. */

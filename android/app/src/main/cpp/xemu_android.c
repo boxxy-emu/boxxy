@@ -779,6 +779,26 @@ void xemu_android_set_async_shaders(bool enabled) {
     LOGI("background shader compilation: %s", enabled ? "on" : "off");
 }
 
+void xemu_android_set_shader_recipes(const char *game, const char *build) {
+    extern void pgraph_vk_prepare_config(const char *, const char *,
+                                         unsigned int);
+    pgraph_vk_prepare_config(game, build, g_surface_scale);
+}
+
+int xemu_android_shader_prepare_progress(void) {
+    extern bool xemu_android_vm_started(void);
+    extern int g_vk_prepare_done, g_vk_prepare_total;
+    if (xemu_android_vm_started()) return -1;
+    int total = __atomic_load_n(&g_vk_prepare_total, __ATOMIC_RELAXED);
+    int done = __atomic_load_n(&g_vk_prepare_done, __ATOMIC_RELAXED);
+    return total ? (int)(1000LL * done / total) : 0;
+}
+
+void xemu_android_skip_shader_prepare(void) {
+    extern void pgraph_vk_prepare_skip(void);
+    pgraph_vk_prepare_skip();
+}
+
 /*
  * The Xbox's own widescreen setting (EEPROM VideoFlags), applied per launch
  * from Boxxy's (per-game) setting.  Games that support widescreen read it and

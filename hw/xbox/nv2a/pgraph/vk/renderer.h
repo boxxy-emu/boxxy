@@ -217,6 +217,7 @@ typedef struct ShaderBinding {
         PshUniformLocs uniform_locs;
     } psh;
     bool locs_pending;      /* uniform locations wait for pending modules */
+    uint64_t noted_key;     /* last pipeline key noted while pending */
 } ShaderBinding;
 
 typedef struct TextureKey {
@@ -388,6 +389,7 @@ typedef struct PGRAPHVkState {
     /* Background shader/pipeline compilation (draw.c). */
     GThreadPool *compile_pool;
     GAsyncQueue *compile_done;
+    bool pipeline_cache_started_empty;
 
     VkPhysicalDevice physical_device;
     VkPhysicalDeviceFeatures enabled_physical_device_features;
@@ -539,6 +541,10 @@ ShaderModuleInfo *pgraph_vk_create_shader_module_from_glsl(
 void pgraph_vk_ref_shader_module(ShaderModuleInfo *info);
 void pgraph_vk_unref_shader_module(PGRAPHVkState *r, ShaderModuleInfo *info);
 void pgraph_vk_destroy_shader_module(PGRAPHVkState *r, ShaderModuleInfo *info);
+bool pgraph_vk_spv_disk_cache_enabled(void);
+VkShaderModule pgraph_vk_prepare_module(PGRAPHVkState *r,
+                                        VkShaderStageFlagBits stage,
+                                        const char *glsl, bool *compiled);
 /* Background compilation: a disk-cache hit (or async off) returns a ready
  * module as above; a miss returns a pending one and queues its compile. */
 ShaderModuleInfo *pgraph_vk_create_shader_module_async(
@@ -645,6 +651,9 @@ void pgraph_vk_finalize_shaders(PGRAPHState *pg);
 void pgraph_vk_update_descriptor_sets(PGRAPHState *pg);
 void pgraph_vk_bind_shaders(PGRAPHState *pg);
 bool pgraph_vk_shader_binding_ready(ShaderBinding *binding);
+void pgraph_vk_shader_module_keys(PGRAPHVkState *r, const ShaderState *state,
+                                  ShaderModuleCacheKey keys[3]);
+MString *pgraph_vk_gen_module_glsl(const ShaderModuleCacheKey *key);
 
 // reports.c
 void pgraph_vk_init_reports(PGRAPHState *pg);
@@ -685,6 +694,27 @@ void pgraph_vk_flush_draw(NV2AState *d);
 void pgraph_vk_begin_command_buffer(PGRAPHState *pg);
 void pgraph_vk_ensure_command_buffer(PGRAPHState *pg);
 void pgraph_vk_ensure_not_in_render_pass(PGRAPHState *pg);
+VkRenderPass pgraph_vk_create_render_pass(PGRAPHVkState *r,
+                                          const RenderPassState *state);
+bool pgraph_vk_prepare_pipeline(PGRAPHVkState *r, const PipelineKey *key,
+                                const ShaderState *state,
+                                const VkShaderModule modules[3],
+                                int num_bindings, int num_attributes,
+                                VkRenderPass render_pass);
+void pgraph_vk_save_pipeline_cache_now(PGRAPHVkState *r);
+
+// prepare.c: shaders compiled before the console starts.  The first three
+// are called by the app, the first before emulation starts.
+void pgraph_vk_prepare_config(const char *game, const char *build,
+                              unsigned int surface_scale);
+void pgraph_vk_prepare_skip(void);
+void pgraph_vk_prepare_leaving(void);
+extern int g_vk_prepare_done, g_vk_prepare_total;
+void pgraph_vk_prepare_start(PGRAPHState *pg);
+void pgraph_vk_prepare_finalize(PGRAPHVkState *r);
+void pgraph_vk_prepare_note(PGRAPHVkState *r, const PipelineKey *key,
+                            const ShaderState *state, int num_bindings,
+                            int num_attributes);
 
 VkCommandBuffer pgraph_vk_begin_nondraw_commands(PGRAPHState *pg);
 void pgraph_vk_end_nondraw_commands(PGRAPHState *pg, VkCommandBuffer cmd);

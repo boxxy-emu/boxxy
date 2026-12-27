@@ -23,6 +23,30 @@
 #include "hw/xbox/nv2a/pgraph/pgraph.h"
 #include "geom.h"
 
+/* The part of the state that is the host driver's, not the game's.  Shader
+ * preparation (vk/prepare.c) also sets it. */
+void pgraph_glsl_set_geom_winding(GeomState *state,
+                                  const struct GPUProperties *gpu_props)
+{
+    switch (state->primitive_mode) {
+    case PRIM_TYPE_TRIANGLES:
+        state->tri_rot0 = gpu_props->geom_shader_winding.tri;
+        state->tri_rot1 = state->tri_rot0;
+        break;
+    case PRIM_TYPE_TRIANGLE_STRIP:
+        state->tri_rot0 = gpu_props->geom_shader_winding.tri_strip0;
+        state->tri_rot1 = gpu_props->geom_shader_winding.tri_strip1;
+        break;
+    case PRIM_TYPE_TRIANGLE_FAN:
+    case PRIM_TYPE_POLYGON:
+        state->tri_rot0 = gpu_props->geom_shader_winding.tri_fan;
+        state->tri_rot1 = state->tri_rot0;
+        break;
+    default:
+        break;
+    }
+}
+
 void pgraph_glsl_set_geom_state(PGRAPHState *pg, GeomState *state)
 {
     state->primitive_mode = (enum ShaderPrimitiveMode)pg->primitive_mode;
@@ -48,24 +72,7 @@ void pgraph_glsl_set_geom_state(PGRAPHState *pg, GeomState *state)
 
     if (pg->renderer->ops.get_gpu_properties) {
         GPUProperties *gpu_props = pg->renderer->ops.get_gpu_properties();
-
-        switch (state->primitive_mode) {
-        case PRIM_TYPE_TRIANGLES:
-            state->tri_rot0 = gpu_props->geom_shader_winding.tri;
-            state->tri_rot1 = state->tri_rot0;
-            break;
-        case PRIM_TYPE_TRIANGLE_STRIP:
-            state->tri_rot0 = gpu_props->geom_shader_winding.tri_strip0;
-            state->tri_rot1 = gpu_props->geom_shader_winding.tri_strip1;
-            break;
-        case PRIM_TYPE_TRIANGLE_FAN:
-        case PRIM_TYPE_POLYGON:
-            state->tri_rot0 = gpu_props->geom_shader_winding.tri_fan;
-            state->tri_rot1 = state->tri_rot0;
-            break;
-        default:
-            break;
-        }
+        pgraph_glsl_set_geom_winding(state, gpu_props);
     }
 }
 

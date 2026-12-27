@@ -65,6 +65,7 @@ static void pgraph_vk_init(NV2AState *d, Error **errp)
                                    memory_region_size(d->vram));
 
     pgraph_vk_determine_gpu_properties(d);
+    pgraph_vk_prepare_start(pg);
 }
 
 static void pgraph_vk_finalize(NV2AState *d)
