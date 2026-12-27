@@ -12,7 +12,8 @@ import com.boxxy.mods.Mods
  * - [Support.NATIVE]: the game draws 16:9 itself when the console is set to
  *   widescreen ([Compatibility.nativeWidescreen]).  The console flag is set.
  * - [Support.MOD]: a widescreen mod makes it draw 16:9 (Halo).  The mod is
- *   applied; the console flag stays off, as the game ignores it.
+ *   applied.  The game ignores the console flag, but it is set all the
+ *   same: the Xbox narrows its own boot logo to suit a 16:9 picture.
  * - [Support.NONE]: neither -- shown 4:3, as anything else would stretch it.
  *
  * A per-game override (the in-game toggle, in a game not on the list) is
@@ -51,8 +52,7 @@ object Widescreen {
     /** The console's widescreen flag for this launch. */
     fun consoleFlag(context: Context, gameKey: String, names: List<String>,
                     dashboard: Boolean = false): Boolean =
-        on(context, gameKey, names, dashboard) &&
-            (dashboard || support(context, gameKey, names) != Support.MOD)
+        on(context, gameKey, names, dashboard)
 
     /** Whether this game's widescreen mods are wanted. */
     fun modOn(context: Context, gameKey: String): Boolean =

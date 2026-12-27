@@ -6314,3 +6314,21 @@ matters if the extra bytes cross into an unmapped page.
 **Not applicable:** AVX/SHA/SSE4.2 work, Wine/Linux syscalls and signals, the
 Oryon-3 NEP erratum (no AFP here), 128-bit divide. **Not worth it:** the disk
 code cache; translation was 4.5% of the vCPU even during boot (AU).
+
+---
+
+## DE. HALO'S WIDESCREEN MOD STRETCHED THE XBOX BOOT LOGO (2026-12-26)
+
+The kernel narrows its own boot logo when the console's widescreen flag is set
+(EEPROM VideoFlags), so a 16:9 TV shows it in shape. For a game with a
+widescreen mod Boxxy showed 16:9 but left the flag off: Halo's logo was 1018 px
+wide against 763 in a 4:3 game (JSRF), 1.33x. Fixed by setting the flag for
+modded games too (`Widescreen.consoleFlag`).
+
+Halo ignores the flag, checked from cold boots with it off and on: same main
+menu, and the same view and HUD in a level started from the menu.
+
+Also seen: the logo stays up ~0.5 s after the game's own mode set (the second
+`xbox gpio: aspect` line), so switching the picture's shape on that signal
+would make the logo jump. Halo's intro videos are 4:3 and are still stretched
+with the mod on.

@@ -2962,7 +2962,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
             GameSettings.setOverride(this, gameSettingsKey, Widescreen.KEY, null)
             mainPrefs.edit().putBoolean(Widescreen.KEY, next).apply()
             if (support == Widescreen.Support.MOD) modWide = next
-            else NativeInterface.setWidescreenLive(next)
+            NativeInterface.setWidescreenLive(next)
         }
         /* The picture follows the setting only with Auto aspect; a fixed
          * aspect would leave this menu's 4:3 / 16:9 untrue. */
