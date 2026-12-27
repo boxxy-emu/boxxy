@@ -185,6 +185,13 @@ object NativeInterface {
     external fun patchGuest(va: Long, expect: ByteArray, bytes: ByteArray, checkOnly: Boolean,
                             current: ByteArray?): Int
 
+    /** Game mods: every patch of the game's mods, to put in (or take out, where
+     *  [on] is false) as a save state is loaded, before the console runs.  One
+     *  element per patch, a mod's together; [original] and [patched] hold all
+     *  their bytes end to end. */
+    external fun setMods(mod: IntArray, on: BooleanArray, va: LongArray, len: IntArray,
+                         original: ByteArray, patched: ByteArray)
+
     /** Diagnostics (debuggable builds only): copy of guest physical memory. */
     external fun debugReadPhys(addr: Long, len: Int): ByteArray?
 

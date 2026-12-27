@@ -702,6 +702,7 @@ bool pgraph_vk_prepare_pipeline(PGRAPHVkState *r, const PipelineKey *key,
                                 int num_bindings, int num_attributes,
                                 VkRenderPass render_pass);
 void pgraph_vk_save_pipeline_cache_now(PGRAPHVkState *r);
+void pgraph_vk_pipeline_cache_flush(bool leaving);
 
 // prepare.c: shaders compiled before the console starts.  The first three
 // are called by the app, the first before emulation starts.
@@ -709,6 +710,7 @@ void pgraph_vk_prepare_config(const char *game, const char *build,
                               unsigned int surface_scale);
 void pgraph_vk_prepare_skip(void);
 void pgraph_vk_prepare_leaving(void);
+bool pgraph_vk_prepare_unsaved(void);
 extern int g_vk_prepare_done, g_vk_prepare_total;
 void pgraph_vk_prepare_start(PGRAPHState *pg);
 void pgraph_vk_prepare_finalize(PGRAPHVkState *r);

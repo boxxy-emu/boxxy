@@ -233,6 +233,9 @@ void pgraph_vk_save_pipeline_cache_now(PGRAPHVkState *r)
     pipeline_cache_write_thread(w);
 }
 
+/* For the calls below, which come from the app's threads. */
+static PGRAPHVkState *pipeline_cache_owner;
+
 /* Returns false if a save is already running (the caller retries later). */
 static bool save_pipeline_cache(PGRAPHVkState *r)
 {
@@ -246,6 +249,32 @@ static bool save_pipeline_cache(PGRAPHVkState *r)
     qemu_thread_create(&thread, "vk.pcache_write", pipeline_cache_write_thread,
                        w, QEMU_THREAD_DETACHED);
     return true;
+}
+
+/*
+ * The game is being paused, or left ([leaving]).  The save in
+ * pgraph_vk_pipeline_cache_tick() waits for 3 quiet seconds of a running game,
+ * so whatever was compiled just before a pause would be lost if the game were
+ * left from there, and compiled again the next time.  Leaving waits for the
+ * file: the process ends next.
+ */
+void pgraph_vk_pipeline_cache_flush(bool leaving)
+{
+    PGRAPHVkState *r = qatomic_load_acquire(&pipeline_cache_owner);
+    if (!r || !g_config.perf.cache_shaders) {
+        return;
+    }
+    bool dirty = qatomic_xchg(&r->pipeline_cache_dirty, false);
+    if (leaving) {
+        if (dirty || pgraph_vk_prepare_unsaved()) {
+            pgraph_vk_save_pipeline_cache_now(r);
+        }
+        while (qatomic_read(&pipeline_cache_save_in_flight)) {
+            g_usleep(1000);
+        }
+    } else if (dirty && !save_pipeline_cache(r)) {
+        qatomic_set(&r->pipeline_cache_dirty, true);
+    }
 }
 
 static void log_cache_stats(void)
@@ -289,14 +318,17 @@ void pgraph_vk_pipeline_cache_tick(PGRAPHState *pg)
     }
 
     /* Save once a burst of new pipelines has settled, not during it. */
-    if (!r->pipeline_cache_dirty ||
-        now - r->pipeline_cache_last_new_us < PIPELINE_CACHE_SETTLE_US) {
+    if (!qatomic_read(&r->pipeline_cache_dirty) ||
+        now - qatomic_read(&r->pipeline_cache_last_new_us) <
+            PIPELINE_CACHE_SETTLE_US) {
         return;
     }
+    /* Cleared first: a worker may finish another one during the save. */
+    qatomic_set(&r->pipeline_cache_dirty, false);
     if (g_config.perf.cache_shaders && !save_pipeline_cache(r)) {
-        return;     /* a save is still running: stay dirty, retry next tick */
+        /* a save is still running: stay dirty, retry next tick */
+        qatomic_set(&r->pipeline_cache_dirty, true);
     }
-    r->pipeline_cache_dirty = false;
 }
 
 /*
@@ -307,14 +339,18 @@ void pgraph_vk_pipeline_cache_tick(PGRAPHState *pg)
  */
 #define PIPELINE_COMPILED_THRESHOLD_US 2000
 
-/* A background pipeline compile was installed: count it, and save the
- * cache once things settle, as for a slow inline one. */
+/* The driver compiled a pipeline (on any thread): save the cache soon. */
+static void pipeline_cache_grew(PGRAPHVkState *r)
+{
+    qatomic_set(&r->pipeline_cache_last_new_us, g_get_monotonic_time());
+    qatomic_set(&r->pipeline_cache_dirty, true);
+}
+
+/* A background pipeline compile was installed: count it. */
 static void pipeline_compiled_async(PGRAPHVkState *r, int64_t us)
 {
     qatomic_inc(&pgraph_vk_cache_stats.pipelines);
     qatomic_add(&pgraph_vk_cache_stats.pipeline_us, us);
-    r->pipeline_cache_dirty = true;
-    r->pipeline_cache_last_new_us = g_get_monotonic_time();
 }
 
 static void pipeline_created(PGRAPHVkState *r, int64_t start_us)
@@ -323,8 +359,7 @@ static void pipeline_created(PGRAPHVkState *r, int64_t start_us)
     qatomic_inc(&pgraph_vk_cache_stats.pipelines);
     qatomic_add(&pgraph_vk_cache_stats.pipeline_us, now - start_us);
     if (now - start_us >= PIPELINE_COMPILED_THRESHOLD_US) {
-        r->pipeline_cache_dirty = true;
-        r->pipeline_cache_last_new_us = now;
+        pipeline_cache_grew(r);
         pgraph_note_shader_compile();      /* the driver compiled it */
     }
 }
@@ -364,6 +399,7 @@ static void init_pipeline_cache(PGRAPHState *pg)
     fprintf(stderr, "vk-cache: pipeline cache loaded %zu KB\n",
             (size_t)size / 1024);
     r->pipeline_cache_started_empty = size == 0;
+    qatomic_store_release(&pipeline_cache_owner, r);
 
     const size_t pipeline_cache_size = 2048;
     lru_init(&r->pipeline_cache);
@@ -387,6 +423,7 @@ static void finalize_pipeline_cache(PGRAPHState *pg)
     g_free(r->pipeline_cache_entries);
     r->pipeline_cache_entries = NULL;
 
+    qatomic_set(&pipeline_cache_owner, NULL);
     while (qatomic_read(&pipeline_cache_save_in_flight)) {
         g_usleep(1000);     /* a background save still reads the cache */
     }
@@ -1383,6 +1420,7 @@ static void compile_worker(gpointer data, gpointer user_data)
         j->result = vkCreateGraphicsPipelines(r->device, r->vk_pipeline_cache,
                                               1, &j->create.info, NULL,
                                               &j->pipeline);
+        pipeline_cache_grew(r);
         pgraph_note_shader_compile();
     } else {
         pgraph_vk_compile_module(r, j->stage, j->glsl, &j->spirv, &j->module);

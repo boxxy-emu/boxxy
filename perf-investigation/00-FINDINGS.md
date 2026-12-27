@@ -6380,3 +6380,34 @@ Limits: a shader never seen before still compiles in play (once), and recipes
 exist only from this version on, so the first gain is at the update after it.
 Not measured: a whole game's list, and frame rate during a background
 preparation after Skip.
+
+---
+
+## DG. COMPILED PIPELINES LOST ON A QUICK EXIT; MODS AFTER A LOAD (2026-12-27)
+
+**Pipeline cache.** SPIR-V is written as it is compiled, but the driver's
+pipeline cache only after 3 quiet seconds of a *running* game (the tick runs
+once a frame). Load, look, pause and leave: the file was never written, and the
+same pipelines were compiled again next time. Now a pause saves it if anything
+is new, and leaving saves and waits (`pgraph_vk_pipeline_cache_flush`). Halo
+slot 7, empty caches and no recipes, Home pressed 2.3 s after the load, then
+the same load again:
+
+| | cache file after the pause | next launch: pipelines | draws skipped |
+|---|---|---|---|
+| before | 147 KB | 3,503 ms | 32,799 |
+| after | 1,476 KB | 174 ms | 10 |
+
+A first run of this test showed no difference: the game still had its recipes,
+so preparation had compiled and saved everything. Remove `shader_recipes` to
+test the caches themselves.
+
+**Mods.** A state brings back the game's code as it was, and ModRunner looks
+once a second, so Halo states from before the widescreen mod were shown
+stretched and then popped. The mods' patches are now also held natively and
+applied in MAIN_OP_LOAD before the console runs (108 patches: ~4 ms). That
+alone left one stretched picture for ~9 display frames: the frame the state was
+already making had its camera set up. So when a load changed a mod, the screen
+keeps its last picture for 2 flips (at most 500 ms). Display frames with the
+old HUD per load of slot 5, filmed at 60 fps, 3 loads each: 18, 14, 9 before;
+0, 0, 0 after.

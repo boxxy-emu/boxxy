@@ -193,6 +193,18 @@ enum {
 };
 int xemu_android_patch_guest(uint64_t va, const uint8_t *expect, const uint8_t *bytes,
                              uint32_t len, bool check_only, uint8_t *current_out);
+#define XEMU_PATCH_MAX 4096
+
+/* The running game's mods, also applied as a save state is loaded.  A mod's
+ * patches are consecutive, with the same [mod] and [on]. */
+typedef struct XemuModPatch {
+    uint64_t va;
+    uint32_t len;
+    int mod;
+    bool on;
+    const uint8_t *original, *patched;
+} XemuModPatch;
+void xemu_android_set_mods(const XemuModPatch *patches, int count);  /* copies */
 bool xemu_android_delete_state(const char *name);
 void xemu_android_prune_states(void);
 const char *xemu_android_last_state_error(void);

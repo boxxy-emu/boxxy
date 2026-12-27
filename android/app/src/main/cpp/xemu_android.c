@@ -1074,22 +1074,30 @@ static void patch_job_free(PatchJob *j)
     g_free(j);
 }
 
+/* With the vCPU stopped.  [current] gets the bytes that were there. */
+static int patch_now(CPUState *cpu, uint64_t va, const uint8_t *expect,
+                     const uint8_t *bytes, uint8_t *current, uint32_t len,
+                     bool check_only)
+{
+    if (cpu_memory_rw_debug(cpu, va, current, len, false) != 0) {
+        return XEMU_PATCH_UNMAPPED;
+    } else if (memcmp(current, bytes, len) == 0) {
+        return XEMU_PATCH_ALREADY;
+    } else if (memcmp(current, expect, len) != 0) {
+        return XEMU_PATCH_MISMATCH;
+    } else if (check_only) {
+        return XEMU_PATCH_READY;
+    }
+    return cpu_memory_rw_debug(cpu, va, (void *)bytes, len, true) == 0
+               ? XEMU_PATCH_APPLIED : XEMU_PATCH_UNMAPPED;
+}
+
 static void patch_work(CPUState *cpu, run_on_cpu_data data)
 {
     PatchJob *j = data.host_ptr;
 
-    if (cpu_memory_rw_debug(cpu, j->va, j->current, j->len, false) != 0) {
-        j->result = XEMU_PATCH_UNMAPPED;
-    } else if (memcmp(j->current, j->bytes, j->len) == 0) {
-        j->result = XEMU_PATCH_ALREADY;
-    } else if (memcmp(j->current, j->expect, j->len) != 0) {
-        j->result = XEMU_PATCH_MISMATCH;
-    } else if (j->check_only) {
-        j->result = XEMU_PATCH_READY;
-    } else {
-        j->result = cpu_memory_rw_debug(cpu, j->va, j->bytes, j->len, true) == 0
-                        ? XEMU_PATCH_APPLIED : XEMU_PATCH_UNMAPPED;
-    }
+    j->result = patch_now(cpu, j->va, j->expect, j->bytes, j->current, j->len,
+                          j->check_only);
     if (qatomic_xchg(&j->state, PATCH_DONE) == PATCH_ABANDONED) {
         patch_job_free(j);
     } else {
@@ -1104,7 +1112,7 @@ int xemu_android_patch_guest(uint64_t va, const uint8_t *expect, const uint8_t *
     PatchJob *j;
     int r;
 
-    if (len == 0 || len > 4096 || !xemu_android_qemu_initialized() || !(cpu = first_cpu)) {
+    if (len == 0 || len > XEMU_PATCH_MAX || !xemu_android_qemu_initialized() || !(cpu = first_cpu)) {
         return XEMU_PATCH_UNAVAILABLE;
     }
     j = g_malloc0(sizeof(*j) + 3 * (size_t)len);
@@ -1129,4 +1137,91 @@ int xemu_android_patch_guest(uint64_t va, const uint8_t *expect, const uint8_t *
     }
     patch_job_free(j);
     return r;
+}
+
+/*
+ * The same mods, for the moment a save state has been loaded and the console
+ * is still stopped (MAIN_OP_LOAD in ui/xemu.c).  ModRunner.kt checks once a
+ * second, so a state from before a mod showed without it for up to that long.
+ * ModRunner hands its list over here and stays in charge otherwise; the rules
+ * are its own (tick and takeOut): a mod goes in whole or not at all, and one
+ * that is off comes out wherever it is.
+ */
+static pthread_mutex_t g_mods_lock = PTHREAD_MUTEX_INITIALIZER;
+static XemuModPatch *g_mod_patches;     /* bytes follow, in one allocation */
+static int g_mod_patch_count;
+
+void xemu_android_set_mods(const XemuModPatch *patches, int count)
+{
+    size_t bytes = 0;
+    for (int i = 0; i < count; i++) {
+        bytes += 2 * (size_t)patches[i].len;
+    }
+    XemuModPatch *copy = g_malloc0(count * sizeof(*copy) + bytes + 1);
+    uint8_t *at = (uint8_t *)(copy + count);
+    for (int i = 0; i < count; i++) {
+        uint32_t len = patches[i].len;
+        copy[i] = patches[i];
+        copy[i].original = memcpy(at, patches[i].original, len);
+        copy[i].patched = memcpy(at + len, patches[i].patched, len);
+        at += 2 * (size_t)len;
+    }
+    pthread_mutex_lock(&g_mods_lock);
+    XemuModPatch *old = g_mod_patches;
+    g_mod_patches = copy;
+    g_mod_patch_count = count;
+    pthread_mutex_unlock(&g_mods_lock);
+    g_free(old);
+}
+
+/* One mod's patches, [n] of them.  Returns how many were written. */
+static int mod_after_load(CPUState *cpu, const XemuModPatch *p, int n)
+{
+    uint8_t current[XEMU_PATCH_MAX];
+    bool on = p->on;
+    int todo = 0, done = 0;
+
+    for (int pass = 0; pass < 2; pass++) {
+        for (int k = 0; k < n; k++) {
+            /* Out in reverse: a jump before the code it jumps to. */
+            const XemuModPatch *q = &p[on ? k : n - 1 - k];
+            int r = patch_now(cpu, q->va, on ? q->original : q->patched,
+                              on ? q->patched : q->original, current, q->len,
+                              pass == 0);
+            if (r == XEMU_PATCH_READY) {
+                todo++;
+            } else if (r == XEMU_PATCH_APPLIED) {
+                done++;
+            } else if (r != XEMU_PATCH_ALREADY) {
+                return done;    /* not this game, or not loaded */
+            }
+        }
+        if (todo == 0) {
+            break;
+        }
+    }
+    return done;
+}
+
+/* Main loop, BQL held, console stopped.  Returns whether anything changed. */
+bool xemu_android_mods_after_load(void)
+{
+    CPUState *cpu = first_cpu;
+    bool changed = false;
+    int n = 0;
+
+    pthread_mutex_lock(&g_mods_lock);
+    for (int i = 0; cpu && i < g_mod_patch_count; i += n) {
+        const XemuModPatch *p = &g_mod_patches[i];
+        for (n = 1; i + n < g_mod_patch_count && p[n].mod == p->mod; n++) {
+        }
+        int done = mod_after_load(cpu, p, n);
+        if (done) {
+            changed = true;
+            LOGI("mods: %d of %d patches %s before the loaded state runs",
+                 done, n, p->on ? "put in" : "taken out");
+        }
+    }
+    pthread_mutex_unlock(&g_mods_lock);
+    return changed;
 }
