@@ -40,7 +40,10 @@ typedef struct GenGeomGlslOptions {
     bool vulkan;
 } GenGeomGlslOptions;
 
+struct GPUProperties;
 void pgraph_glsl_set_geom_state(PGRAPHState *pg, GeomState *geom);
+void pgraph_glsl_set_geom_winding(GeomState *geom,
+                                  const struct GPUProperties *gpu_props);
 
 bool pgraph_glsl_need_geom(const GeomState *state);
 

@@ -311,6 +311,10 @@ extern int g_shader_compiles;
 extern int64_t g_shader_compile_last_us;   /* g_get_monotonic_time(), 0 = never */
 void pgraph_note_shader_compile(void);
 
+/* Set by the app before launch, cleared once the renderer has prepared the
+ * game's shaders (vk/prepare.c): the console waits for it to start. */
+extern int g_pgraph_prepare_hold;
+
 // FIXME: Add new function pgraph_is_texture_sampler_active()
 
 static inline uint32_t pgraph_reg_r(PGRAPHState *pg, unsigned int r)

@@ -130,6 +130,13 @@ object NativeInterface {
 
     /** Background shader compilation (Vulkan); set before startEmulation(). */
     external fun setAsyncShaders(enabled: Boolean)
+    /** Whose shaders to prepare before the console starts, and the installed
+     *  build: a new one checks them all again.  Before startEmulation(). */
+    external fun setShaderRecipes(game: String, build: String)
+    /** -1 once the console has started, else 0..1000 through the shaders. */
+    external fun getShaderPrepareProgress(): Int
+    /** Start the console now; the rest is prepared behind the game. */
+    external fun skipShaderPrepare()
     /** Honour the guest's x87 rounding mode (C4). Before startEmulation(). */
     external fun setX87Rounding(enabled: Boolean)
     /** The Xbox's widescreen setting (EEPROM VideoFlags). Before startEmulation(). */

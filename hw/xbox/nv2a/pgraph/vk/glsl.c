@@ -417,7 +417,7 @@ typedef struct SpvCacheHeader {
     uint32_t spv_len;
 } SpvCacheHeader;
 
-static bool spv_disk_cache_enabled(void)
+bool pgraph_vk_spv_disk_cache_enabled(void)
 {
     /* Debug builds embed source and skip the optimiser; do not mix them. */
     return g_config.perf.cache_shaders &&
@@ -499,6 +499,25 @@ static void spv_cache_store(PGRAPHVkState *r, VkShaderStageFlagBits stage,
     g_file_set_contents(path, buf, len, NULL);
 }
 
+/* Shader preparation: the module for this GLSL, compiled into the disk cache
+ * first if it is not there yet (*compiled).  Any thread. */
+VkShaderModule pgraph_vk_prepare_module(PGRAPHVkState *r,
+                                        VkShaderStageFlagBits stage,
+                                        const char *glsl, bool *compiled)
+{
+    size_t glsl_len = strlen(glsl);
+    GByteArray *spirv = spv_cache_load(r, stage, glsl, glsl_len);
+    *compiled = !spirv;
+    if (!spirv) {
+        spirv = pgraph_vk_compile_glsl_to_spv(
+            r, vk_shader_stage_to_glslang_stage(stage), glsl);
+        spv_cache_store(r, stage, glsl, glsl_len, spirv);
+    }
+    VkShaderModule module = pgraph_vk_create_shader_module_from_spv(r, spirv);
+    g_byte_array_unref(spirv);
+    return module;
+}
+
 ShaderModuleInfo *pgraph_vk_create_shader_module_from_glsl(
     PGRAPHVkState *r, VkShaderStageFlagBits stage, const char *glsl)
 {
@@ -507,7 +526,7 @@ ShaderModuleInfo *pgraph_vk_create_shader_module_from_glsl(
     info->glsl = strdup(glsl);
 
     size_t glsl_len = strlen(glsl);
-    bool use_disk = spv_disk_cache_enabled();
+    bool use_disk = pgraph_vk_spv_disk_cache_enabled();
     int64_t t0 = g_get_monotonic_time();
     info->spirv = use_disk ? spv_cache_load(r, stage, glsl, glsl_len) : NULL;
     int64_t t1 = g_get_monotonic_time();
@@ -533,7 +552,7 @@ ShaderModuleInfo *pgraph_vk_create_shader_module_from_glsl(
 ShaderModuleInfo *pgraph_vk_create_shader_module_async(
     PGRAPHVkState *r, VkShaderStageFlagBits stage, const char *glsl)
 {
-    if (!g_vk_async_compile || !spv_disk_cache_enabled()) {
+    if (!g_vk_async_compile || !pgraph_vk_spv_disk_cache_enabled()) {
         return pgraph_vk_create_shader_module_from_glsl(r, stage, glsl);
     }
     ShaderModuleInfo *info = g_malloc0(sizeof(*info));

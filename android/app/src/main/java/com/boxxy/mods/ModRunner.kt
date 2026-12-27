@@ -86,12 +86,19 @@ class ModRunner(
         return State.ACTIVE
     }
 
-    /** If all of [m]'s patched bytes are in place, put the original ones back. */
+    /** Put the original bytes back wherever [m]'s are in place.  Not always
+     *  everywhere: a save state from an older version of the mod has only the
+     *  patches that version had. */
     private fun takeOut(m: Mod) {
+        var found = 0
         for (p in m.patches) {
-            val r = NativeInterface.patchGuest(p.address, p.patched, p.original, true, null)
-            if (r != PatchResult.READY) return               // not (all) there: nothing to take out
+            when (NativeInterface.patchGuest(p.address, p.patched, p.original, true, null)) {
+                PatchResult.READY -> found++
+                PatchResult.ALREADY -> {}
+                else -> return                               // not this game, or not loaded
+            }
         }
+        if (found == 0) return
         for (p in m.patches.asReversed()) {
             val r = NativeInterface.patchGuest(p.address, p.patched, p.original, false, null)
             if (r != PatchResult.APPLIED && r != PatchResult.ALREADY) {
@@ -99,7 +106,7 @@ class ModRunner(
                 return
             }
         }
-        Log.i(TAG, "${m.id}: switched off, so took its ${m.patches.size} patches out")
+        Log.i(TAG, "${m.id}: switched off, so took its $found patches out")
     }
 
     private companion object {

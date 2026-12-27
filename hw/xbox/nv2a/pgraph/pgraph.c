@@ -44,6 +44,7 @@
 
 NV2AState *g_nv2a;
 
+int g_pgraph_prepare_hold;
 int g_shader_compiles;
 int64_t g_shader_compile_last_us;
 
@@ -536,6 +537,9 @@ static void init_renderer(PGRAPHState *pg)
 void pgraph_init_thread(NV2AState *d)
 {
     init_renderer(&d->pgraph);
+    if (d->pgraph.renderer->type != CONFIG_DISPLAY_RENDERER_VULKAN) {
+        qatomic_set(&g_pgraph_prepare_hold, 0);     /* prepares nothing */
+    }
 }
 
 void pgraph_destroy(PGRAPHState *pg)

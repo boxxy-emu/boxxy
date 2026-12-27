@@ -6332,3 +6332,51 @@ Also seen: the logo stays up ~0.5 s after the game's own mode set (the second
 `xbox gpio: aspect` line), so switching the picture's shape on that signal
 would make the logo jump. Halo's intro videos are 4:3 and are still stretched
 with the mod on.
+
+---
+
+## DF. SHADER PREPARATION: NOTHING IS COMPILED TWICE IN PLAY (2026-12-26)
+
+Both shader caches start over when what made them changes: an update that
+touches the generators, another driver, another internal resolution. Each time
+every shader was compiled again during play. Now each game keeps recipes (the
+NV2A state behind each pipeline, `files/shader_recipes/<game>.txt`), and
+whatever the caches may not cover is built before the console starts
+(`vk/prepare.c`). Dolphin does the same but drops its list when its format
+version changes; ours is named text fields, so it survives updates.
+
+**Measured** (Thor, 3x, cold boot then a save state in Halo; caches as given):
+
+| | compiled in play | pipelines in play | draws skipped |
+|---|---|---|---|
+| Halo slot 7, real partly stale caches, before | 39 | 3,492 ms | 45,490 |
+| same caches, prepared (1.06 s before the start) | 0 | 3 ms | 0 |
+| Halo, empty caches, not prepared | 118 | 3,777 ms | 51,482 |
+| Halo, empty, recipes from Turnip, built-in driver (0.94 s) | 8* | 45 ms | 0 |
+| JSRF intro, empty, not prepared | 32 | 207 ms | 2,618 |
+| JSRF intro, empty, prepared (0.08 s) | 8* | 0 ms | 0 |
+
+\* the renderer's own, made when it starts.
+
+- **Cost:** 7 workers build ~140 different pipelines a second. 1,872 made-up
+  different ones took 13.4 s, and 27 s behind a running game after Skip (2
+  workers). When everything is prepared it costs only reading the list
+  (1-2 ms).
+- **A recipe must hold only the game's state.** Two members of ShaderState are
+  not: `vsh.surface_scale_factor`, and `geom.tri_rot0/1`, the *driver's*
+  triangle winding. With them recorded, another scale or driver prepared
+  shaders nobody asked for, and the totals still looked right ("144 checked").
+  Only the in-play count (`vk-cache:` line) gives it away.
+- **Record draws that are skipped, too.** JSRF shows some things for a frame or
+  two; they were gone before their shaders were ready, so no pipeline was ever
+  made, and the same 5 shaders were compiled at every launch.
+- The renderer started at 1x and switched on the first frame, so the boot
+  shaders were compiled for the wrong scale. It now starts at the game's.
+- Play time counts from the console's start: counted from the launch, leaving
+  after 15 s of preparing would have saved an unstarted console over the
+  Quick Resume point.
+
+Limits: a shader never seen before still compiles in play (once), and recipes
+exist only from this version on, so the first gain is at the update after it.
+Not measured: a whole game's list, and frame rate during a background
+preparation after Skip.
