@@ -220,7 +220,7 @@ class HaloCompanion(private val context: Context) : GameCompanion {
                             }
                         }
                         val moved = pos != null && (lastPos == null || dist(lastPos, pos) > 0.01f)
-                        model.pos = pos; model.fwd = snap.fwd; model.flying = snap.flying
+                        model.body = snap.body; model.pos = pos; model.fwd = snap.fwd; model.flying = snap.flying
                         val markersChanged = model.markers != snap.markers
                         val counts = snap.markers.groupingBy { it.kind }.eachCount()
                         if (counts != lastMarkerCounts) {

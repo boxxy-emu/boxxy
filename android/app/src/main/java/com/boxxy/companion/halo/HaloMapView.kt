@@ -17,6 +17,7 @@ import javax.microedition.khronos.opengles.GL10
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
@@ -108,6 +109,7 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
         private var aspect = 1f
         private val target = FloatArray(3)
         private var hasTarget = false
+        private val glide = HaloGlide()
         /** 0 on foot to 1 in flight, gliding. */
         private var flight = 0f
 
@@ -197,7 +199,7 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
             if (uploaded !== scene.section) {
                 glBindBuffer(GL_ARRAY_BUFFER, vbo)
                 glBufferData(GL_ARRAY_BUFFER, scene.section.verts.size * 4, floats(scene.section.verts), GL_STATIC_DRAW)
-                uploaded = scene.section; hasTarget = false
+                uploaded = scene.section; hasTarget = false; glide.reset()
             }
             if (shownScene !== scene) {
                 val lists = arrayOf(scene.depth, scene.walls, scene.floors, scene.lines)
@@ -210,8 +212,10 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
             }
 
             // Camera: glide towards the player, orbit at the player's chosen angle and distance.
-            val pos = model.pos
-            var moving = false
+            val pos = if (glide.step(model)) glide.pos else null
+            var moving = pos != null && glide.moving
+            // The same glide at any frame rate.
+            fun ease(rate: Float) = 1 - exp(-rate * glide.dt)
             val ground = model.ground
             if (pos != null) {
                 // At the height of the floor, not the feet, so jumping does not bob the view.
@@ -220,11 +224,11 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
                 if (!hasTarget) { at.copyInto(target); hasTarget = true }
                 for (k in 0..2) {
                     val d = at[k] - target[k]
-                    if (abs(d) > 0.01f) { target[k] += d * 0.18f; moving = true } else target[k] = at[k]
+                    if (abs(d) > 0.01f) { target[k] += d * ease(12f); moving = true } else target[k] = at[k]
                 }
             }
             val to = if (model.flying) 1f else 0f
-            if (abs(to - flight) > 0.005f) { flight += (to - flight) * 0.08f; moving = true } else flight = to
+            if (abs(to - flight) > 0.005f) { flight += (to - flight) * ease(5f); moving = true } else flight = to
             val dist = model.distance * (1f + FLIGHT_ZOOM * flight)
             val yaw = Math.toRadians(model.yaw.toDouble())
             val pitch = Math.toRadians((model.pitch + FLIGHT_TILT * flight).coerceAtMost(89f).toDouble())
@@ -354,9 +358,6 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
                 glUniform1f(uCut, 1f)
                 glUniform1f(uEdge, 0f)
                 glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0)
-                val f = model.fwd
-                val heading = if (f != null && abs(f[0]) + abs(f[1]) > 0.01f)
-                    Math.toDegrees(atan2(f[1], f[0]).toDouble()).toFloat() else 0f
                 val size = max(0.45f, dist / 40f)
                 glBindBuffer(GL_ARRAY_BUFFER, markerVbo)
                 glVertexAttribPointer(0, 3, GL_FLOAT, false, 0, 0)
@@ -376,7 +377,7 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
                 }
                 Matrix.setIdentityM(model4, 0)
                 Matrix.translateM(model4, 0, pos[0], pos[1], pos[2] + 0.05f)
-                Matrix.rotateM(model4, 0, heading, 0f, 0f, 1f)
+                Matrix.rotateM(model4, 0, glide.heading, 0f, 0f, 1f)
                 Matrix.scaleM(model4, 0, size, size, size)
                 Matrix.multiplyMM(tmp, 0, mvp, 0, model4, 0)
                 glUniformMatrix4fv(uMvp, 1, false, tmp, 0)
@@ -505,6 +506,8 @@ class HaloMapModel {
     @Volatile var scene: HaloMapScene? = null
     @Volatile var pos: FloatArray? = null
     @Volatile var fwd: FloatArray? = null
+    /** Where those were read, to read them again ([HaloGlide]). */
+    @Volatile var body: HaloBody? = null
     /** Flying: the map is cut at the player's height, seen from higher up and further away. */
     @Volatile var flying = false
     /** Flying: the height of what is straight below, if known. */

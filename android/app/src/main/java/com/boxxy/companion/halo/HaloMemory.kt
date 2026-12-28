@@ -55,7 +55,12 @@ data class HaloSnapshot(
     val waypoints: List<FloatArray> = emptyList(),
     /** The mission objective, as the pause screen has it, or null. */
     val objective: String? = null,
+    /** Where [pos] and [fwd] were read. */
+    val body: HaloBody? = null,
 )
+
+/** An object in guest RAM: its address, and whether it is a vehicle. */
+class HaloBody(val addr: Long, val vehicle: Boolean)
 
 enum class HaloMarkerKind { ENEMY, ALLY, NEUTRAL, VEHICLE, WEAPON, HEALTH }
 
@@ -142,18 +147,19 @@ class HaloLive {
     }
 
     /** What [o] (the start of an object) is attached to, or itself, with the
-     *  handle (NONE for itself); null if that is gone. */
-    private fun root(o: ByteBuffer): Pair<ByteBuffer, Long>? {
-        var at = o; var handle = NONE
+     *  handle (NONE for itself) and address; null if that is gone. */
+    private fun root(o: ByteBuffer, addr: Long): Triple<ByteBuffer, Long, Long>? {
+        var at = o; var handle = NONE; var from = addr
         val oh by lazy { GuestRam.read(OBJECT_HDR, 0x38) }
         repeat(4) {                                      // a gunner on a vehicle on a dropship
             val up = u32(at, ATTACHED)
-            if (up == NONE) return at to handle
+            if (up == NONE) return Triple(at, handle, from)
             val i = up and 0xFFFF
             if (i >= u16(oh ?: return null, 0x20)) return null
             val e = GuestRam.read(phys(u32(oh!!, 0x34)) + i * 12, 12) ?: return null
             if (u16(e, 0).toLong() != up shr 16) return null
-            at = GuestRam.read(phys(u32(e, 8)), HEAD) ?: return null
+            from = phys(u32(e, 8))
+            at = GuestRam.read(from, HEAD) ?: return null
             handle = up
         }
         return null
@@ -165,7 +171,8 @@ class HaloLive {
         if (i >= u16(oh, 0x20)) return null
         val e = GuestRam.read(phys(u32(oh, 0x34)) + i * 12, 12) ?: return null
         if (u16(e, 0).toLong() != handle shr 16) return null       // gone, its slot reused
-        val o = root(GuestRam.read(phys(u32(e, 8)), HEAD) ?: return null)?.first ?: return null
+        val addr = phys(u32(e, 8))
+        val o = root(GuestRam.read(addr, HEAD) ?: return null, addr)?.first ?: return null
         return FloatArray(3) { o.getFloat(0x0C + it * 4) }
     }
 
@@ -336,23 +343,30 @@ class HaloLive {
         if (obj < 0) return HaloSnapshot(map, section, -1, null, null, objective = goal)
         /* The player, or the vehicle they are in: a rider's own position is
          * relative to it, and put the map at the level's origin. */
-        val (o, vehicle) = GuestRam.read(obj, HEAD)?.let { root(it) } ?: return HaloSnapshot(map, section, -1, null, null, objective = goal)
+        val (o, vehicle, addr) = GuestRam.read(obj, HEAD)?.let { root(it, obj) } ?: return HaloSnapshot(map, section, -1, null, null, objective = goal)
         val pos = floatArrayOf(o.getFloat(0x0C), o.getFloat(0x10), o.getFloat(0x14))
-        val fwd = floatArrayOf(o.getFloat(0x24), o.getFloat(0x28), o.getFloat(0x2C))
-        if (vehicle != NONE) {
-            /* The way it is headed, also with the nose straight up or down,
-             * where the facing has no direction on the map but the roof does. */
-            val z = fwd[2]
-            fwd[0] -= z * o.getFloat(0x30); fwd[1] -= z * o.getFloat(0x34)
-        }
+        val fwd = heading(o, vehicle != NONE)
         if (pos.any { it.isNaN() || it > 1e5f || it < -1e5f }) return HaloSnapshot(map, section, -1, null, null, objective = goal)
         val cluster = u16(o, 0x4C).let { if (it == 0xFFFF) -1 else it }
         return HaloSnapshot(map, section, cluster, pos, fwd,
                             vehicle != NONE && flies(u32(o, 0)),
-                            if (vehicle != NONE) speed(o) else null, markers(pos, vehicle), waypoints(), goal)
+                            if (vehicle != NONE) speed(o) else null, markers(pos, vehicle), waypoints(), goal,
+                            HaloBody(addr, vehicle != NONE))
     }
 
     companion object {
+        /** Which way an object faces. */
+        fun heading(o: ByteBuffer, vehicle: Boolean): FloatArray {
+            val f = floatArrayOf(o.getFloat(0x24), o.getFloat(0x28), o.getFloat(0x2C))
+            if (vehicle) {
+                /* The way it is headed, also with the nose straight up or down,
+                 * where the facing has no direction on the map but the roof does. */
+                val z = f[2]
+                f[0] -= z * o.getFloat(0x30); f[1] -= z * o.getFloat(0x34)
+            }
+            return f
+        }
+
         const val TAG_INDEX = 0x3A6000L
         /** Virtual: a handle (its top bit set with a profile loaded), the name
          *  (UTF-16, 11 characters at most) at +4, a byte per campaign level at
