@@ -20,9 +20,14 @@ class HaloGround(
     val x0: Float, val y0: Float, val cell: Float, val w: Int, val h: Int,
     /** Row by row from ([x0], [y0]); never empty. */
     val heights: FloatArray,
+    /** How far above those the walls are cut (see [HaloFloors.rise]). */
+    val rises: FloatArray,
     /** The player's floor when this was worked out. */
     val level: Float,
 ) {
+    /** For the shader: height and rise, point by point. */
+    fun pairs() = FloatArray(heights.size * 2) { if (it and 1 == 0) heights[it / 2] else rises[it / 2] }
+
     fun at(x: Float, y: Float): Float {
         val i = ((x - x0) / cell + 0.5f).toInt().coerceIn(0, w - 1)
         val j = ((y - y0) / cell + 0.5f).toInt().coerceIn(0, h - 1)
@@ -36,6 +41,8 @@ class HaloGround(
     companion object {
         /** Feet up to this far above a floor are over it: a jump. */
         const val JUMP = 1.2f
+        /** World units (about 3 m each) of wall shown at least: a storey's, no ceiling. */
+        const val RISE = 0.9f
     }
 }
 
@@ -226,7 +233,51 @@ class HaloFloors(private val sec: HaloSection) {
             val c = queue[k]
             if (far[c] > beside) out[c] = min(out[c], height)
         }
-        return HaloGround(x0, y0, cell, w, h, out, height)
+        return HaloGround(x0, y0, cell, w, h, out, rise(out, queue, reached), height)
+    }
+
+    /**
+     * How much of the walls to show above each point: a storey in rooms and
+     * corridors, more the wider and the higher the space is, so a canyon
+     * looks like one.  Not more, or walls would hide the floor behind them
+     * and the storey above would show.  [queue] has the points in the order
+     * they were filled, the first [reached] of them floors.
+     */
+    private fun rise(ground: FloatArray, queue: IntArray, reached: Int): FloatArray {
+        // The way up to a ceiling or another storey.
+        val clear = FloatArray(w * h) { Float.MAX_VALUE }
+        for (t in 0 until sec.tris) {
+            if (abs(sec.triUp[t].toInt()) < LEVEL || sec.triMat[t] == HaloSection.INVISIBLE) continue
+            samples(t) { c, z -> val up = z - ground[c]; if (up > HaloGround.RISE && up < clear[c]) clear[c] = up }
+        }
+        // The way to the nearest edge of the floor; then the widest near each point, less with distance.
+        val wide = FloatArray(w * h)
+        for (k in 0 until reached) wide[queue[k]] = 1e6f
+        sweep { c, n -> if (wide[n] + cell < wide[c]) wide[c] = wide[n] + cell }
+        for (c in wide.indices) if (wide[c] >= 1e6f) wide[c] = 0f
+        sweep { c, n -> if (wide[n] - cell * 0.5f > wide[c]) wide[c] = wide[n] - cell * 0.5f }
+        val rise = FloatArray(w * h)
+        for (k in 0 until reached) {
+            val c = queue[k]
+            rise[c] = HaloGround.RISE + min(MORE, min((clear[c] - HaloGround.RISE - 0.2f) * 0.4f, wide[c] * 0.4f)).coerceAtLeast(0f)
+        }
+        // The walls take it from the floor beside them.
+        for (k in reached until w * h) {
+            val c = queue[k]; val i = c % w; val j = c / w
+            for (d in 0..3) {
+                val ni = i + DX[d]; val nj = j + DY[d]
+                if (ni in 0 until w && nj in 0 until h) rise[c] = max(rise[c], rise[nj * w + ni])
+            }
+        }
+        // Without steps where a doorway meets a hall: no steeper than a gentle slope.
+        sweep { c, n -> if (rise[n] + cell * 0.4f < rise[c]) rise[c] = rise[n] + cell * 0.4f }
+        return rise
+    }
+
+    /** [f] on every point with each neighbour, forwards and then backwards over the grid. */
+    private inline fun sweep(f: (Int, Int) -> Unit) {
+        for (c in 0 until w * h) { if (c % w > 0) f(c, c - 1); if (c >= w) f(c, c - w) }
+        for (c in w * h - 1 downTo 0) { if (c % w < w - 1) f(c, c + 1); if (c < w * (h - 1)) f(c, c + w) }
     }
 
     private companion object {
@@ -236,6 +287,10 @@ class HaloFloors(private val sec: HaloSection) {
         /** Face normal z x100 from which a surface counts as floor (about 50 degrees:
          *  a little over what can be walked, but not the skirting along a wall). */
         const val WALKABLE = 64
+        /** Face normal z x100, up or down, of what counts as overhead: not a canyon's own walls. */
+        const val LEVEL = 50
+        /** The most wall shown over [HaloGround.RISE], in the open. */
+        const val MORE = 4.1f
         /** So that a point on the seam of two faces is on one of them. */
         private const val EDGE = 1e-3f
         /** Floors this close in height, from one column to the next, are connected. */

@@ -229,6 +229,16 @@ the guest's virtual DNS forwards to the device's resolver, `SLIRP_DNS`).
 Signing in... / Not connected / Sign-in refused, labelled "Insignia". The
 guest reports none of it:
 
+- **Loading a save state can lose the account (2026-12-27).** A state carries the
+  whole hard disk, so loading one made before the account existed brings back a
+  disk without it. Of the 22 states on the Thor, only Halo 2's resume point still
+  had the account; the disk in use had none. Fixed: the account table is read
+  before a load and written back after it (`xemu_xboxlive_before_load` /
+  `_after_load`), held in memory only. With no account before the load, the
+  state's own stays, so resuming Halo 2 brings it back and later loads keep it.
+  The write is flushed in the background: without that, killing the app after a
+  load lost it again. Checked on the Thor over loads and a killed app; signing
+  in to Insignia afterwards is not tested.
 - **Accounts** come from the console's hard disk: a table at byte 0x1800
   (sector 0xC), a 12-byte header (apparently checksum, version, count),
   then 0x6C-byte XONLINE_USER records with the gamertag at +0x0C, domain

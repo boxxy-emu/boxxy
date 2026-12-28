@@ -255,6 +255,8 @@ typedef struct TextureBinding {
     uint64_t hash;
     unsigned int draw_time;
     uint32_t submit_time;
+    /* What the image holds instead of the game's own texture, or NULL. */
+    const struct TextureReplacement *replacement;
 } TextureBinding;
 
 typedef struct QueryReport {

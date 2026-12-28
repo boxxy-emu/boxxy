@@ -192,6 +192,12 @@ object NativeInterface {
     external fun setMods(mod: IntArray, on: BooleanArray, va: LongArray, len: IntArray,
                          original: ByteArray, patched: ByteArray)
 
+    /** Game mods: draw [pixels] wherever the game uses the texture with this
+     *  size, format (NV097 colour format) and [hash].  Before emulation starts.
+     *  See hw/xbox/nv2a/pgraph/vk/texture-replace.h. */
+    external fun addTexture(format: Int, width: Int, height: Int, hash: Long, scale: Int,
+                            rects: IntArray, pixels: ByteArray): Boolean
+
     /** Diagnostics (debuggable builds only): copy of guest physical memory. */
     external fun debugReadPhys(addr: Long, len: Int): ByteArray?
 

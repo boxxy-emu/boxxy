@@ -119,33 +119,33 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
                 "#version 300 es\nuniform mat4 uMvp; layout(location=0) in vec3 aPos;\n" +
                 "layout(location=1) in float aA; out float vZ; out float vA; out vec2 vXY;\n" +
                 "void main() { vZ = aPos.z; vXY = aPos.xy; vA = aA; gl_Position = uMvp * vec4(aPos, 1.0); }",
-                // The cutaway: nothing more than a little over head height above the floor there
-                // (the ground grid, [HaloGround]; uFollow 0: above the height uCut), so walls
+                // The cutaway: nothing more than a storey above the floor there, or a few in the open
+                // (the ground grid, [HaloGround]: height and rise; uFollow 0: above the height uCut), so walls
                 // never stand between the camera and the floor; where a wall is sliced, a bright
                 // line (uEdge), which reads as a floor plan; levels well below, dimmer.
                 "#version 300 es\nprecision highp float; uniform vec4 uColor; uniform float uCut, uEdge, uFollow, uBlend, uLevel, uAbove; uniform vec2 uLow;\n" +
                 "uniform highp sampler2D uGround, uOldGround; uniform vec3 uGrid;\n" +
                 "in float vZ; in float vA; in vec2 vXY; out vec4 o;\n" +
-                "float ground(highp sampler2D s) {\n" +       // by hand: float textures don't filter
+                "vec2 ground(highp sampler2D s) {\n" +       // by hand: float textures don't filter
                 "  ivec2 top = textureSize(s, 0) - 1;\n" +
                 "  vec2 p = clamp((vXY - uGrid.xy) / uGrid.z, vec2(0.0), vec2(top)); ivec2 i = ivec2(p); vec2 f = p - vec2(i);\n" +
-                "  float a = texelFetch(s, i, 0).r, b = texelFetch(s, min(i + ivec2(1, 0), top), 0).r;\n" +
-                "  float c = texelFetch(s, min(i + ivec2(0, 1), top), 0).r, d = texelFetch(s, min(i + 1, top), 0).r;\n" +
+                "  vec2 a = texelFetch(s, i, 0).rg, b = texelFetch(s, min(i + ivec2(1, 0), top), 0).rg;\n" +
+                "  vec2 c = texelFetch(s, min(i + ivec2(0, 1), top), 0).rg, d = texelFetch(s, min(i + 1, top), 0).rg;\n" +
                 "  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);\n" +
                 "}\n" +
                 "void main() {\n" +
-                "  float cut = uCut;\n" +
+                "  float cut = uCut, low = uCut;\n" +
                 "  if (uFollow > 0.0) {\n" +
-                "    float g = ground(uGround);\n" +
+                "    vec2 g = ground(uGround);\n" +
                 "    if (uBlend < 1.0) g = mix(ground(uOldGround), g, uBlend);\n" +
-                "    cut = max(cut, g + $CUT_ABOVE);\n" +
+                "    cut = max(cut, g.x + g.y); low = max(low, g.x + $CUT_ABOVE);\n" +
                 "  }\n" +
                 "  if (uAbove > 0.0) {\n" +                      // only what the cut took away, fading out upwards
                 "    if (vZ <= cut || vZ > cut + uAbove) discard;\n" +
                 "    o = vec4(uColor.rgb, uColor.a * (1.0 - (vZ - cut) / uAbove)); return;\n" +
                 "  }\n" +
                 "  if (vZ > cut) discard;\n" +
-                "  float low = min(cut, uLevel);\n" +              // under a higher storey is not "far below"
+                "  low = min(low, uLevel);\n" +              // under a higher storey is not "far below"
                 "  float a = uColor.a * mix(0.3, 1.0, smoothstep(low - uLow.y, low - uLow.x, vZ));\n" +
                 "  vec3 c = uColor.rgb;\n" +
                 "  if (uEdge > 0.0 && cut - vZ < fwidth(vZ) * 1.6) { c = vec3(0.31, 0.85, 1.0); a = uEdge; }\n" +
@@ -402,7 +402,7 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
                 groundTex.reverse()
                 glActiveTexture(GL_TEXTURE0)
                 glBindTexture(GL_TEXTURE_2D, groundTex[0])
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, g.w, g.h, 0, GL_RED, GL_FLOAT, floats(g.heights))
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RG32F, g.w, g.h, 0, GL_RG, GL_FLOAT, floats(g.pairs()))
                 shownGround = g; groundAt = now
             }
             glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, groundTex[1])
@@ -468,7 +468,7 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
 
     private companion object {
         /** World units (about 3 m each) kept above the floor: a storey's walls, no ceiling. */
-        const val CUT_ABOVE = 0.9f
+        const val CUT_ABOVE = HaloGround.RISE
         /** Changing to another storey's ground. */
         const val BLEND_MS = 400f
         /** Below the cut by this much, geometry starts to dim, down to 30% at [LOW_FADE]. */

@@ -5915,6 +5915,22 @@ SetVertexShaderConstant call; eax/ecx are dead there.  Result: the pulse
 ring is round and centred on the disc and blips land inside it, as a
 temporary mod and then as the built-in mod (29 patches).
 
+**Dots left of the tracker's centre (2026-12-28).**  Measured on a 1920x1080
+screenshot: the pulse ring's centre at x 198.73, the disc's at 200.97, the same
+height.  The game puts the dots' layer at x = 89; the remap above ends in
+`sar $2`, so 66.75 became 66: 0.75 units, 2.25 pixels.  The remap itself can't
+be edited (saves hold its bytes), so a new patch at 0x6e5c8, just after it, adds
+(3x mod 4)/4 to the centre.  HUD elements go through the same `sar $2`, but
+by whole anchors: a part can sit up to 0.75 units left of its true place.
+After it, on a save made with the older mod: pulse rings at 201.0-201.1. The
+player's own dot stays about 1.4 px left of the disc's centre and 1.1-1.5 px
+low; with the mod off it is the same (1.45 and 1.1), so that is the game's.
+
+**Screenshots slow the game (2026-12-28).**  `screencap` in a loop during play:
+18 and 10 slow frames in 8 s, against 0, 1 and 0 without, same scripted walk,
+same build. The vCPU's own work was equal (about 3 s) but it waited 4.5-4.8 s
+for a core instead of 0.2. Never judge speed while capturing.
+
 **Messages with inline icons (2026-12-25, slot 8: "Hold X to swap for
 <weapon>").**  The X overlapped "Hold" and the weapon icon sat far right:
 the text was still drawn in the stretched 4:3 layout, while the icons go
@@ -6455,3 +6471,90 @@ images): same as the old code, nothing lost, all repairable.
 too-low ones were only seen with the new code (110 and 55 clusters, against 0
 in two old runs), which writes the cached counts at other moments. Every such
 image repaired to "No errors".
+
+## DI. HALO'S HUD: WHAT DRAWS IT, AND THE PLAYER'S STATE IN RAM (2026-12-27)
+
+For the "No HUD" mod and the readouts on the lower screen. Addresses are the
+USA Rev 2 disc's; checked in the disassembly and on RAM dumps of saves, then on
+the Thor.
+
+**Drawing.** `0xe3330` draws one player's HUD, skipped as a whole by the script
+flag `show_hud` (byte at `*(0x2e4598)`). Its parts:
+
+| Function | Called at | Draws |
+|---|---|---|
+| `0xdb5d0` | `0xdc20c` | weapon panel, ammo |
+| `0xdb3b0` | `0xdc25a` | grenades |
+| `0xdcc40` | `0xe3401` | health, shields, motion tracker |
+| `0xde8b0` | `0xe340f` | waypoints |
+| `0xdac60` | `0xdc1f5` | reticle |
+| `0xdc9a0` | | hit direction arrows (read from the code, not seen on screen) |
+| `0xdf760` | | on-screen messages |
+
+The mod replaces the first four calls with `add esp, n`, n being what the callee
+pops. `show_hud` itself was not used: it also takes the reticle away.
+
+**State.** The unit: health +0x90, shields +0x94 (1 = full), weapon in hand
++0x2A2 (u16, index into the handles at +0x2A8), grenade kind +0x2CC, counts
++0x2CE (frag) and +0x2CF (plasma). The weapon: used charge +0x1F0 (float),
+reserve +0x25E, loaded +0x260 (both u16). Its tag: magazines at +0x4F0, each with
+the most carried +8 and the magazine size +10. A weapon that carries 0 rounds runs
+on a charge. The game shows one health bar less than full at 0.93: it rounds down.
+A vehicle's condition is its own health, +0x90 in the vehicle object (the game
+draws 8 segments and a wrench under its name); a weapon's heat is +0x1EC. The
+damaged state of a vehicle has not been seen on screen.
+
+## DJ. REPLACEMENT TEXTURES (SHARP HUD): NO MEASURABLE COST, AND A PGO TRAP (2026-12-27)
+
+A mod can give larger images for a game's textures (`vk/texture-replace.c`),
+recognised by size, format and a hash of their contents. The hash is only taken
+when a texture is uploaded, so nothing is added to a bind that finds its image.
+
+**Cost.** Halo slot 3, 3x, mod off / on / on / off in four launches, 12 s each,
+from schedstat: NV2A thread 1186 / 1185 / 1196 / 1194 ms, vCPU 3694 / 3681 /
+3696 / 3692 ms; GPU busy about 20% in all four.
+
+**The trap.** The first version called `create_texture()` again from a helper
+when an image had to change size. Being recursive, it was no longer inlined into
+`pgraph_vk_bind_textures()`, both lost their profile, and the file's `.text.hot`
+went from 0x21e0 to 0x318 bytes, with no warning. Taking the function's address
+did the same. Calling back through a volatile pointer to the public entry point,
+and keeping the new code in `noinline` helpers without new branches in the hot
+function, brought it back (0x2204). To check an edit to a hot file, compare
+`llvm-objdump -h` `.text.hot` and `llvm-nm -S` before and after. What the lost
+profile would have cost was not measured.
+
+**Halo's images** (tag `ui\hud\bitmaps\combined\...`): panels, icons and ammo
+marks are swizzled AY8 or A8Y8, 32 to 256 texels wide. `hud_ammo_meters` holds in
+its luminance the order in which marks go out, so a redrawn mark must keep one
+value all over.
+
+Changing an image's size while it is in use (the texture's memory now holds
+another picture) did not come up in play over five save states; it was tested by
+forcing it 32 times in a throwaway build.
+
+`hud_unit_meters` works the same way for shields, health and vehicle condition.
+Where its luminance is 0 the game takes a mark for a full one, so the value has
+to reach a little beyond each mark, or the soft edge of an empty one shows.
+Every HUD image can be read from the disc's level files (zlib after the first
+2048 bytes; the pixels' file offset is at +24 in the bitmap's record), and equals
+what the game holds in memory.
+
+`hud_ammo_meters` holds the plasma weapons' heat gauge too (the wedge at 0,62).
+The same rule applies: left as the game's own image, enlarged with soft edges, it
+drew dark lines beside the grid whenever the weapon was hot. An image with meters
+in it needs every part redrawn, with the value carried past its edges.
+
+The reticles, the tracker's dots and sweep and a few others are DXT1 or DXT3, not
+AY8/A8Y8. The renderer already unpacks those to four channels, so their
+replacements are given as four channels; the hash is taken over the compressed
+bytes. The on-screen messages' words are drawn with the game's font (`ui\large_ui`
+and others), whose letters are not an ordinary HUD image, so they stay as they are;
+the button discs, sticks and triggers in `hud_msg_icons` are images and are redrawn.
+
+**Cost with all 67 images** (slot 3, 3x, on / off / on, 9.3 s each, schedstat and
+clock both read on the device): NV2A thread 101.3 / 100.7 / 99.5 ms per second,
+vCPU 333 / 317 / 330, 30 fps in all. The vCPU difference has the opposite sign in
+an earlier off / on / off set (3930 / 3800 / 3990 ms in 12 s), so it is noise.
+That earlier set, from `/proc/.../stat`, showed the NV2A thread at 1290 / 710 /
+1270 ms, a saving that was not there: use schedstat, not utime+stime, for it.

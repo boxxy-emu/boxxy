@@ -685,6 +685,8 @@ static void main_thread_bh(void *opaque)
 
     case MAIN_OP_LOAD: {
         extern bool xemu_load_touched;
+        extern void xemu_xboxlive_before_load(void);
+        extern void xemu_xboxlive_after_load(void);
         bool was_running = runstate_is_running();
         int64_t lt0 = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
         xemu_load_touched = false;
@@ -692,6 +694,7 @@ static void main_thread_bh(void *opaque)
         if (!was_running) {
             vm_state_notify(false, RUN_STATE_RESTORE_VM);
         }
+        xemu_xboxlive_before_load();
         {
             bool handled;
             g_main_req.ok = xemu_fast_load(g_main_req.name, state_dir(),
@@ -702,6 +705,7 @@ static void main_thread_bh(void *opaque)
                                               NULL, &g_main_req.err);
             }
         }
+        xemu_xboxlive_after_load();
         ALOGI("loadstate '%s': %lld ms, ok=%d", g_main_req.name,
               (long long)(qemu_clock_get_ms(QEMU_CLOCK_REALTIME) - lt0),
               g_main_req.ok);

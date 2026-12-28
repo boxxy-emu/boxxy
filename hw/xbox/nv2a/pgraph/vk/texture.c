@@ -29,6 +29,7 @@
 #include "qemu/fast-hash.h"
 #include "qemu/lru.h"
 #include "renderer.h"
+#include "texture-replace.h"
 #if defined(__ANDROID__) || defined(ANDROID)
 #include <sys/system_properties.h>
 #endif
@@ -1426,6 +1427,182 @@ static bool is_linear_filter_supported_for_format(PGRAPHVkState *r,
            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
 }
 
+/*
+ * Replacement textures (texture-replace.h).  These are kept out of line, and
+ * called where create_texture() has no branch of its own for them, so that its
+ * control flow, and with it its PGO profile, is as without them.
+ */
+static __attribute__((noinline)) const TextureReplacement *
+find_replacement(PGRAPHState *pg, const TextureBinding *binding)
+{
+    NV2AState *d = container_of(pg, NV2AState, pgraph);
+    const TextureShape *s = &binding->key.state;
+
+    if (s->dimensionality != 2 || s->cubemap || s->border) {
+        return NULL;
+    }
+    return texture_replacement_find(
+        s->color_format, s->width, s->height,
+        (const uint8_t *)d->vram_ptr + binding->key.texture_vram_offset);
+}
+
+/* A new image is about to be made for binding: is it for a replacement? */
+static __attribute__((noinline)) void
+choose_replacement(PGRAPHState *pg, TextureBinding *binding,
+                   bool surface_to_texture, VkImageCreateInfo *info)
+{
+    binding->replacement =
+        surface_to_texture ? NULL : find_replacement(pg, binding);
+    if (binding->replacement) {
+        texture_replacement_size(binding->replacement, &info->extent.width,
+                                 &info->extent.height);
+        info->mipLevels = texture_replacement_levels(binding->replacement);
+    }
+}
+
+static __attribute__((noinline)) void
+adjust_replacement_sampler(const TextureBinding *binding,
+                           VkSamplerCreateInfo *info)
+{
+    if (binding->replacement) {
+        info->magFilter = info->minFilter = VK_FILTER_LINEAR;
+        info->mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        info->minLod = 0.0f;
+        info->maxLod = texture_replacement_levels(binding->replacement) - 1;
+        /* Prefer the larger level: the sharpest that does not shimmer. */
+        info->mipLodBias = -0.5f;
+    }
+}
+
+static void upload_replacement(PGRAPHState *pg, TextureBinding *binding)
+{
+    NV2AState *d = container_of(pg, NV2AState, pgraph);
+    PGRAPHVkState *r = pg->vk_renderer_state;
+    const TextureReplacement *t = binding->replacement;
+    StorageBuffer *staging = &r->storage_buffers[BUFFER_STAGING_SRC];
+    VkFormat format =
+        kelvin_color_format_vk_map[binding->key.state.color_format].vk_format;
+
+    nv2a_profile_inc_counter(NV2A_PROF_TEX_UPLOAD);
+
+    assert(texture_replacement_bytes(t) <= staging->buffer_size);
+    uint8_t *mapped;
+    VK_CHECK(vmaMapMemory(r->allocator, staging->allocation, (void *)&mapped));
+    /* Built in ordinary memory: each level is read to make the next. */
+    g_autofree uint8_t *image = g_malloc(texture_replacement_bytes(t));
+    texture_replacement_build(
+        t, (const uint8_t *)d->vram_ptr + binding->key.texture_vram_offset,
+        image);
+    memcpy(mapped, image, texture_replacement_bytes(t));
+    vmaFlushAllocation(r->allocator, staging->allocation, 0, VK_WHOLE_SIZE);
+    vmaUnmapMemory(r->allocator, staging->allocation);
+
+    VkBufferImageCopy regions[16];
+    int levels = texture_replacement_levels(t);
+    assert(levels <= ARRAY_SIZE(regions));
+    unsigned int width, height;
+    texture_replacement_size(t, &width, &height);
+    VkDeviceSize offset = 0;
+    for (int i = 0; i < levels; i++) {
+        regions[i] = (VkBufferImageCopy){
+            .bufferOffset = offset,
+            .imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .imageSubresource.mipLevel = i,
+            .imageSubresource.layerCount = 1,
+            .imageExtent = (VkExtent3D){ width >> i, height >> i, 1 },
+        };
+        offset += (VkDeviceSize)(width >> i) * (height >> i) *
+                  texture_replacement_bytes_per_pixel(t);
+    }
+
+    VkCommandBuffer cmd = pgraph_vk_begin_single_time_commands(pg);
+    pgraph_vk_begin_debug_marker(r, cmd, RGBA_GREEN, __func__);
+
+    VkBufferMemoryBarrier host_barrier = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer = staging->buffer,
+        .size = VK_WHOLE_SIZE
+    };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1,
+                         &host_barrier, 0, NULL);
+    pgraph_vk_transition_image_layout(pg, cmd, binding->image, format,
+                                      binding->current_layout,
+                                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdCopyBufferToImage(cmd, staging->buffer, binding->image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, levels,
+                           regions);
+    pgraph_vk_transition_image_layout(pg, cmd, binding->image, format,
+                                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    binding->current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    nv2a_profile_inc_counter(NV2A_PROF_QUEUE_SUBMIT_4);
+    pgraph_vk_end_debug_marker(r, cmd);
+    pgraph_vk_end_single_time_commands(pg, cmd);
+}
+
+/* Fill binding's image, made for what the game's memory holds now. */
+static __attribute__((noinline)) void
+upload_new_texture(PGRAPHState *pg, int texture_idx, TextureBinding *binding)
+{
+    if (binding->replacement) {
+        upload_replacement(pg, binding);
+    } else {
+        upload_texture_image(pg, texture_idx, binding);
+    }
+}
+
+/*
+ * Not called by name below: a function seen to be recursive is not inlined,
+ * and create_texture() and its caller would both lose their PGO profile.
+ */
+static void (*volatile bind_textures_again)(NV2AState *d) =
+    pgraph_vk_bind_textures;
+
+/*
+ * Replace binding's image, for one of another size.  Binding this draw's
+ * textures over again makes it, as if new; those that were done are found.
+ */
+static void remake_texture(PGRAPHState *pg, int texture_idx,
+                           TextureBinding *binding)
+{
+    /* The pending draws may use the old image; this waits for them. */
+    pgraph_vk_finish(pg, VK_FINISH_REASON_NEED_BUFFER_SPACE);
+    texture_cache_release_node_resources(pg->vk_renderer_state, binding);
+    pg->texture_dirty[texture_idx] = true;
+    bind_textures_again(container_of(pg, NV2AState, pgraph));
+}
+
+/* The game changed a texture whose image exists.  Another replacement, or none
+ * where there was one, needs an image of another size. */
+static __attribute__((noinline)) void
+upload_changed_texture(PGRAPHState *pg, int texture_idx,
+                       TextureBinding *binding)
+{
+    if (find_replacement(pg, binding) == binding->replacement) {
+        upload_new_texture(pg, texture_idx, binding);
+        return;
+    }
+    remake_texture(pg, texture_idx, binding);
+}
+
+/* The game drew into a texture whose image exists. */
+static __attribute__((noinline)) void
+copy_changed_surface(PGRAPHState *pg, int texture_idx, SurfaceBinding *surface,
+                     TextureBinding *binding)
+{
+    if (binding->replacement) {
+        remake_texture(pg, texture_idx, binding);
+    } else {
+        copy_surface_to_texture(pg, surface, binding);
+    }
+}
+
 static void create_texture(PGRAPHState *pg, int texture_idx)
 {
     NV2A_VK_DGROUP_BEGIN("Creating texture %d", texture_idx);
@@ -1555,7 +1732,7 @@ static void create_texture(PGRAPHState *pg, int texture_idx)
     if (binding_found) {
         if (surface_to_texture) {
             if (surface->draw_time != snode->draw_time) {
-                copy_surface_to_texture(pg, surface, snode);
+                copy_changed_surface(pg, texture_idx, surface, snode);
             }
         } else {
             if (possibly_dirty) {
@@ -1568,7 +1745,7 @@ static void create_texture(PGRAPHState *pg, int texture_idx)
                 }
             }
             if (from_surface || (possibly_dirty && content_hash != snode->hash)) {
-                upload_texture_image(pg, texture_idx, snode);
+                upload_changed_texture(pg, texture_idx, snode);
                 snode->hash = content_hash;
                 snode->draw_time = 0;
             }
@@ -1631,6 +1808,8 @@ static void create_texture(PGRAPHState *pg, int texture_idx)
         pgraph_apply_scaling_factor(pg, &image_create_info.extent.width,
                                         &image_create_info.extent.height);
     }
+
+    choose_replacement(pg, snode, surface_to_texture, &image_create_info);
 
     VmaAllocationCreateInfo alloc_create_info = {
         .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
@@ -1771,6 +1950,7 @@ static void create_texture(PGRAPHState *pg, int texture_idx)
         .pNext = sampler_next_struct,
     };
 
+    adjust_replacement_sampler(snode, &sampler_create_info);
     VK_CHECK(vkCreateSampler(r->device, &sampler_create_info, NULL,
                              &snode->sampler));
 
@@ -1781,7 +1961,7 @@ static void create_texture(PGRAPHState *pg, int texture_idx)
     if (surface_to_texture) {
         copy_surface_to_texture(pg, surface, snode);
     } else {
-        upload_texture_image(pg, texture_idx, snode);
+        upload_new_texture(pg, texture_idx, snode);
         snode->draw_time = 0;
     }
 
@@ -1854,6 +2034,7 @@ static void texture_cache_entry_init(Lru *lru, LruNode *node, const void *state)
     snode->image_view = VK_NULL_HANDLE;
     snode->sampler = VK_NULL_HANDLE;
     snode->draw_time = 0;
+    snode->replacement = NULL;
     snode->hash = 0;
     snode->possibly_dirty = false;
     snode->page_hashes = NULL;
