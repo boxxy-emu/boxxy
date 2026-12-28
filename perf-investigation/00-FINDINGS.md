@@ -6455,3 +6455,35 @@ images): same as the old code, nothing lost, all repairable.
 too-low ones were only seen with the new code (110 and 55 clusters, against 0
 in two old runs), which writes the cached counts at other moments. Every such
 image repaired to "No errors".
+
+## DI. HALO'S HUD: WHAT DRAWS IT, AND THE PLAYER'S STATE IN RAM (2026-12-27)
+
+For the "No HUD" mod and the readouts on the lower screen. Addresses are the
+USA Rev 2 disc's; checked in the disassembly and on RAM dumps of saves, then on
+the Thor.
+
+**Drawing.** `0xe3330` draws one player's HUD, skipped as a whole by the script
+flag `show_hud` (byte at `*(0x2e4598)`). Its parts:
+
+| Function | Called at | Draws |
+|---|---|---|
+| `0xdb5d0` | `0xdc20c` | weapon panel, ammo |
+| `0xdb3b0` | `0xdc25a` | grenades |
+| `0xdcc40` | `0xe3401` | health, shields, motion tracker |
+| `0xde8b0` | `0xe340f` | waypoints |
+| `0xdac60` | `0xdc1f5` | reticle |
+| `0xdc9a0` | | hit direction arrows (read from the code, not seen on screen) |
+| `0xdf760` | | on-screen messages |
+
+The mod replaces the first four calls with `add esp, n`, n being what the callee
+pops. `show_hud` itself was not used: it also takes the reticle away.
+
+**State.** The unit: health +0x90, shields +0x94 (1 = full), weapon in hand
++0x2A2 (u16, index into the handles at +0x2A8), grenade kind +0x2CC, counts
++0x2CE (frag) and +0x2CF (plasma). The weapon: used charge +0x1F0 (float),
+reserve +0x25E, loaded +0x260 (both u16). Its tag: magazines at +0x4F0, each with
+the most carried +8 and the magazine size +10. A weapon that carries 0 rounds runs
+on a charge. The game shows one health bar less than full at 0.93: it rounds down.
+A vehicle's condition is its own health, +0x90 in the vehicle object (the game
+draws 8 segments and a wrench under its name); a weapon's heat is +0x1EC. The
+damaged state of a vehicle has not been seen on screen.
