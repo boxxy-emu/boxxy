@@ -49,6 +49,8 @@ data class HaloSnapshot(
     val flying: Boolean = false,
     /** How fast the vehicle the player is in moves, world units a second; null on foot. */
     val speed: Float? = null,
+    /** That vehicle; null on foot. */
+    val vehicle: HaloVehicle? = null,
     /** Other things around the player worth showing (see [HaloLive.markers]). */
     val markers: List<HaloMarker> = emptyList(),
     /** The game's own waypoints on screen now: world positions. */
@@ -57,7 +59,29 @@ data class HaloSnapshot(
     val objective: String? = null,
     /** Where [pos] and [fwd] were read. */
     val body: HaloBody? = null,
+    /** The player's own state, null when there is no living player. */
+    val vitals: HaloVitals? = null,
 )
+
+/** What Halo's HUD says about the player. */
+data class HaloVitals(
+    /** 1 is full; an overshield goes up to 3. */
+    val shield: Float,
+    val health: Float,
+    val frags: Int,
+    val plasmas: Int,
+    /** The kind thrown next is the plasma grenade. */
+    val plasmaNext: Boolean,
+    /** Null with none in hand: driving, say. */
+    val weapon: HaloWeapon?,
+)
+
+/** [name] by its tag ("banshee"); [health] 1 when undamaged. */
+data class HaloVehicle(val name: String, val health: Float)
+
+/** [loaded] and [reserve] rounds, of [size] a magazine, or for one that runs on a charge, [battery] (percent). */
+data class HaloWeapon(val name: String, val loaded: Int, val reserve: Int, val size: Int, val battery: Int?,
+                      /** 0 cool, 1 overheated. */ val heat: Float)
 
 /** An object in guest RAM: its address, and whether it is a vehicle. */
 class HaloBody(val addr: Long, val vehicle: Boolean)
@@ -93,7 +117,7 @@ class HaloLive {
         if (count <= 0 || count > 20000) return false
         val same = key == scnr to count
         if (same && now - tagsAt < TAGS_MS) return true
-        tagArray = arr
+        tagArray = arr; weaponTag = -1L
         val scnrEntry = GuestRam.read(phys(arr) + (scnr and 0xFFFF) * 32, 32) ?: return false
         if (u32(scnrEntry, 12) != scnr) return false
         map = GuestRam.cstr(phys(u32(scnrEntry, 16)))?.substringAfterLast('\\')
@@ -202,7 +226,7 @@ class HaloLive {
         val sb = StringBuilder()
         for (k in 0 until len / 2) { val c = text.getChar(k * 2); if (c == '\u0000') break; sb.append(c) }
         return sb.toString().replace("|n", " ").replace(Regex("\\s+"), " ")
-            .trim().removePrefix("\u00BB").trim().ifEmpty { null }
+            .trim().trimStart('\u00BB', '>').trim().ifEmpty { null }
     }
 
     private fun findObject(): Long {
@@ -318,16 +342,58 @@ class HaloLive {
     }
 
     /** A Banshee, or a dropship (as a passenger), by its tag's name. */
-    private fun flies(tag: Long): Boolean {
-        if (tag != flierTag) {
-            flierTag = tag
-            val name = tagName(tag) ?: ""
-            flier = FLIERS.any { it in name }
+    private fun flies(tag: Long) = vehicleName(tag).let { n -> FLIERS.any { it in n } }
+
+    private fun vehicleName(tag: Long): String {
+        if (tag != vehicleTag) {
+            vehicleTag = tag
+            vehicleName = (tagName(tag) ?: "").substringAfterLast('\\').replace('_', ' ')
         }
-        return flier
+        return vehicleName
     }
-    private var flierTag = -1L
-    private var flier = false
+    private var vehicleTag = -1L
+    private var vehicleName = ""
+
+    /**
+     * The player's shields, health, grenades and weapon.  Offsets are the PC
+     * game's (well known) less 0x50, checked against RAM dumps of four saves
+     * (2026-12-27); the magazine alone is elsewhere, at 0x25E.
+     */
+    private fun vitals(): HaloVitals? {
+        val u = GuestRam.read(obj, UNIT_SIZE) ?: return null
+        val shield = u.getFloat(0x94); val health = u.getFloat(0x90)
+        if (!(health > 0f && health <= 1f) || !(shield >= 0f && shield < 10f)) return null
+        val at = u16(u, 0x2A2)
+        val weapon = if (at < 4) weapon(u32(u, 0x2A8 + at * 4)) else null
+        return HaloVitals(shield, health, u.get(0x2CE).toInt() and 0xFF, u.get(0x2CF).toInt() and 0xFF,
+                          u.get(0x2CC).toInt() == 1, weapon)
+    }
+
+    private fun weapon(handle: Long): HaloWeapon? {
+        if (handle == NONE) return null
+        val oh = GuestRam.read(OBJECT_HDR, 0x38) ?: return null
+        val i = handle and 0xFFFF
+        if (i >= u16(oh, 0x20)) return null
+        val e = GuestRam.read(phys(u32(oh, 0x34)) + i * 12, 12) ?: return null
+        val w = GuestRam.read(phys(u32(e, 8)), 0x264) ?: return null
+        val tag = u32(w, 0)
+        if (tag != weaponTag) {
+            weaponName = tagName(tag)?.substringAfterLast('\\') ?: return null
+            /* The tag's first magazine: the rounds carried at most, and in one magazine. */
+            val entry = GuestRam.read(phys(tagArray) + (tag and 0xFFFF) * 32, 32) ?: return null
+            val mags = GuestRam.read(phys(u32(entry, 20)) + 0x4F0, 8) ?: return null
+            val m = if (u32(mags, 0) in 1..2) GuestRam.read(phys(u32(mags, 4)), 12) else null
+            weaponCarries = m?.let { u16(it, 8) } ?: 0; weaponSize = m?.let { u16(it, 10) } ?: 0
+            weaponTag = tag
+        }
+        val charge = if (weaponCarries == 0) ((1f - w.getFloat(0x1F0)).coerceIn(0f, 1f) * 100).roundToInt() else null
+        return HaloWeapon(weaponName, u16(w, 0x260), u16(w, 0x25E), weaponSize, charge,
+                          w.getFloat(0x1EC).coerceIn(0f, 1f))
+    }
+    private var weaponTag = -1L
+    private var weaponName = ""
+    private var weaponCarries = 0
+    private var weaponSize = 0
 
     fun tick(): HaloSnapshot? {
         // Reloads the level's tables when the tag index changes (a new level, or a load).
@@ -350,8 +416,9 @@ class HaloLive {
         val cluster = u16(o, 0x4C).let { if (it == 0xFFFF) -1 else it }
         return HaloSnapshot(map, section, cluster, pos, fwd,
                             vehicle != NONE && flies(u32(o, 0)),
-                            if (vehicle != NONE) speed(o) else null, markers(pos, vehicle), waypoints(), goal,
-                            HaloBody(addr, vehicle != NONE))
+                            if (vehicle != NONE) speed(o) else null,
+                            if (vehicle != NONE) HaloVehicle(vehicleName(u32(o, 0)), o.getFloat(0x90).coerceIn(0f, 1f)) else null, markers(pos, vehicle), waypoints(), goal,
+                            HaloBody(addr, vehicle != NONE), vitals())
     }
 
     companion object {
@@ -390,6 +457,8 @@ class HaloLive {
         private const val NONE = 0xFFFFFFFFL
         private val FLIERS = listOf("banshee", "pelican", "dropship")
         private const val TAGS_MS = 2000L
+        /** How much of the player's unit [vitals] reads. */
+        private const val UNIT_SIZE = 0x2D0
         /** How much of an object is read. */
         private const val HEAD = ATTACHED + 4
         /** World units (about 3 m each): units this close show, about Halo's

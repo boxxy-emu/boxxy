@@ -26,15 +26,19 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.boxxy.R
 import com.boxxy.companion.GameCompanion
+import com.boxxy.companion.PanelLook
 import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -53,6 +57,7 @@ import kotlin.math.sqrt
 class HaloCompanion(private val context: Context) : GameCompanion {
     override val tabTitle = "Map"
     override val tabIcon = R.drawable.ic_panel_map
+    override val look get() = LOOK
 
     private val model = HaloMapModel().also { it.onLongPress = { main.post { askClear.value = true } } }
     private val main = Handler(Looper.getMainLooper())
@@ -64,6 +69,8 @@ class HaloCompanion(private val context: Context) : GameCompanion {
     /** In a vehicle: its speed, and in one that flies the height above what is below; "" otherwise. */
     private val speed = mutableStateOf("")
     private val altitude = mutableStateOf("")
+    private val vehicle = mutableStateOf<HaloVehicle?>(null)
+    private val vitals = mutableStateOf<HaloVitals?>(null)
     private val status = mutableStateOf("")
     /** Outside a level: [HaloIdle] instead of the map. */
     private val idle = mutableStateOf(true)
@@ -123,6 +130,7 @@ class HaloCompanion(private val context: Context) : GameCompanion {
         val trail = ArrayDeque<FloatArray>()
         var trailKey: String? = null
         var key: String? = null
+        var lastVitals: HaloVitals? = null
         var known = profileStore.load()
         main.post { profile.value = known }
         var profileAt = 0L
@@ -134,6 +142,8 @@ class HaloCompanion(private val context: Context) : GameCompanion {
                 }
                 if (clearRequest != 0) { clearRequest = 0; model.scene = null; lastPos = null }
                 val snap = live.tick()
+                val v = snap?.vitals
+                if (v != lastVitals) { lastVitals = v; main.post { vitals.value = v } }
                 if (snap != null && System.currentTimeMillis() - profileAt > 1000) {
                     profileAt = System.currentTimeMillis()
                     val p = live.profile()
@@ -240,7 +250,7 @@ class HaloCompanion(private val context: Context) : GameCompanion {
                              snap.objective ?: "", waypointDistance(pos, snap.waypoints),
                              snap.speed?.let { "${(it * METRES).roundToInt()} m/s" } ?: "",
                              model.under?.takeIf { pos != null && snap.flying }
-                                 ?.let { "${max(0f, (pos!![2] - it) * METRES).roundToInt()} m" } ?: "")
+                                 ?.let { "${max(0f, (pos!![2] - it) * METRES).roundToInt()} m" } ?: "", craft = snap.vehicle)
                     }
                 }
                 saveDirty(force = false)
@@ -257,12 +267,12 @@ class HaloCompanion(private val context: Context) : GameCompanion {
     }
 
     private fun post(l: String, a: String, s: String, o: String = "", d: String = "",
-                     v: String = "", h: String = "", away: Boolean = false) {
+                     v: String = "", h: String = "", away: Boolean = false, craft: HaloVehicle? = null) {
         if (level.value == l && area.value == a && status.value == s &&
             objective.value == o && distance.value == d && speed.value == v && altitude.value == h &&
-            idle.value == away) return
+            idle.value == away && vehicle.value == craft) return
         main.post { level.value = l; area.value = a; status.value = s; objective.value = o; distance.value = d
-                    speed.value = v; altitude.value = h; idle.value = away }
+                    speed.value = v; altitude.value = h; idle.value = away; vehicle.value = craft }
     }
 
     private fun revealRoomGround(sec: HaloSection, r: Reveal, c: Int) {
@@ -333,44 +343,42 @@ class HaloCompanion(private val context: Context) : GameCompanion {
         return HaloMapScene(sec, lines.toArray(), walls.toArray(), floors.toArray(), depth.toArray())
     }
 
+    /** The map fills the screen; Halo's HUD lettering lies over it. */
     @Composable
-    override fun Content() {
-        val cyan = Color(0xFF4FD8FF)
-        Column(Modifier.fillMaxSize()) {
-            // Halo's HUD look: thin cyan frame, spaced capitals.
-            if (level.value.isNotEmpty()) Row(verticalAlignment = Alignment.Bottom, modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
-                /* The level only: the section's name ("1", "Interior A") is
-                 * Bungie's internal one and meant nothing to a player.  It is
-                 * still tracked, for "clear this area". */
-                Text(level.value.uppercase(), style = HUD.copy(fontSize = 17.sp, color = cyan),
-                     modifier = Modifier.weight(1f))
-                if (objective.value.isEmpty()) Distance(Modifier)
-            }
-            // The waypoint is where the objective is: its distance goes on that line.
-            if (objective.value.isNotEmpty()) {
-                Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = 3.dp)) {
-                    Text(objective.value, style = HUD.copy(fontSize = 14.sp, letterSpacing = 0.5.sp, color = Color(0xFFDCEFF7)),
-                         modifier = Modifier.weight(1f).alignByBaseline())
-                    Distance(Modifier.padding(start = 12.dp).alignByBaseline())
+    override fun Content(corner: Dp, bottom: Dp) {
+        val cyan = BLUE
+        Box(Modifier.fillMaxSize().background(BACKGROUND)) {
+            AndroidView(factory = { HaloMapView(it, model) }, modifier = Modifier.fillMaxSize())
+            if (level.value.isNotEmpty()) {
+                // The lettering stays readable over a busy map: one smooth shade behind it.
+                Box(Modifier.fillMaxWidth().height(130.dp).background(Brush.verticalGradient(
+                    0f to BACKGROUND.copy(alpha = 0.9f), 0.45f to BACKGROUND.copy(alpha = 0.6f), 1f to Color.Transparent)))
+                Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp)) {
+                    /* The level only: the section's name ("1", "Interior A") is
+                     * Bungie's internal one and meant nothing to a player.  It is
+                     * still tracked, for "clear this area". */
+                    Text(level.value.uppercase(), style = HUD.copy(fontSize = 17.sp, color = cyan),
+                         maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(end = corner))
+                    // The waypoint is where the objective is: its distance goes on that line.
+                    Row(Modifier.fillMaxWidth().padding(top = 6.dp)) {
+                        Text(objective.value, style = HUD.copy(fontSize = 14.sp, letterSpacing = 0.5.sp, color = INK),
+                             modifier = Modifier.weight(1f).alignByBaseline())
+                        Distance(Modifier.padding(start = 12.dp).alignByBaseline())
+                    }
                 }
             }
-            if (level.value.isNotEmpty()) Spacer(Modifier.height(6.dp))
-            val shape = RoundedCornerShape(6.dp)
-            Box(Modifier.weight(1f).fillMaxWidth().clip(shape)
-                    .border(BorderStroke(1.dp, cyan.copy(alpha = 0.45f)), shape)
-                    .background(Color(0xFF04070D))) {
-                AndroidView(factory = { HaloMapView(it, model) }, modifier = Modifier.fillMaxSize())
-                Column(Modifier.align(Alignment.BottomStart).padding(10.dp)) {
-                    if (altitude.value.isNotEmpty()) Readout("ALT", altitude.value, cyan)
-                    if (speed.value.isNotEmpty()) Readout("SPD", speed.value, cyan)
-                }
-                if (status.value.isNotEmpty()) {
-                    Text(status.value, style = HUD.copy(fontSize = 13.sp, color = cyan.copy(alpha = 0.8f)),
-                         modifier = Modifier.align(Alignment.Center))
-                }
-                if (idle.value) HaloIdle(profile.value, LEVELS.values.toList(), HUD, cyan)
-                if (askClear.value) ClearPrompt(cyan)
+            val v = vitals.value?.takeIf { level.value.isNotEmpty() }
+            if (v != null) Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(125.dp + bottom).background(
+                Brush.verticalGradient(0f to Color.Transparent, 0.55f to BACKGROUND.copy(alpha = 0.6f), 1f to BACKGROUND.copy(alpha = 0.9f))))
+            Column(Modifier.align(Alignment.BottomStart).padding(start = 20.dp, end = 20.dp, bottom = 16.dp + bottom)) {
+                HaloHud(v, vehicle.value, speed.value, altitude.value, HUD)
             }
+            if (status.value.isNotEmpty()) {
+                Text(status.value, style = HUD.copy(fontSize = 13.sp, color = cyan.copy(alpha = 0.8f)),
+                     modifier = Modifier.align(Alignment.Center))
+            }
+            if (idle.value) HaloIdle(profile.value, LEVELS.values.toList(), HUD, cyan)
+            if (askClear.value) ClearPrompt(cyan)
         }
     }
 
@@ -378,18 +386,6 @@ class HaloCompanion(private val context: Context) : GameCompanion {
     private fun Distance(modifier: Modifier) {
         if (distance.value.isNotEmpty())
             Text("\u25C6 " + distance.value, style = HUD.copy(fontSize = 15.sp, color = Color(0xFFFF9466)), modifier = modifier)
-    }
-
-    @Composable
-    private fun Readout(name: String, value: String, cyan: Color) {
-        Row {
-            Text(name, style = HUD.copy(fontSize = 12.sp, color = cyan.copy(alpha = 0.7f)),
-                 modifier = Modifier.width(38.dp).alignByBaseline())
-            // Figures of one width, so the numbers do not shake as they change.
-            Text(value, style = HUD.copy(fontSize = 13.sp, letterSpacing = 1.sp, color = Color(0xFFDCEFF7),
-                                         fontFeatureSettings = "tnum"),
-                 modifier = Modifier.alignByBaseline())
-        }
     }
 
     /** Held finger on the map: clear what has been explored, here or everywhere. */
@@ -442,6 +438,12 @@ class HaloCompanion(private val context: Context) : GameCompanion {
 
         private val HUD = TextStyle(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Medium,
                                     letterSpacing = 2.sp)
+        /** The blue of Halo's own HUD and menus. */
+        private val BLUE = Color(0xFF62A8F8)
+        private val INK = Color(0xFFDCEFF7)
+        /** HaloMapView clears to the same. */
+        private val BACKGROUND = Color(0xFF04070D)
+        private val LOOK = PanelLook(BACKGROUND, BLUE, INK, HUD, caps = true)
 
         private fun dist(a: FloatArray, b: FloatArray): Float {
             val dx = a[0] - b[0]; val dy = a[1] - b[1]; val dz = a[2] - b[2]

@@ -84,6 +84,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -93,12 +94,18 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.semantics.clearAndSetSemantics
-import androidx.compose.ui.layout.layout
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.setViewTreeLifecycleOwner
 import androidx.lifecycle.setViewTreeViewModelStoreOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.boxxy.R
+import com.boxxy.companion.PanelLook
 import com.boxxy.ui.theme.XemuTheme
 import kotlinx.coroutines.launch
 
@@ -163,6 +170,9 @@ class BottomPanelState {
         COMPANION(Tab.COMPANION),
     }
 
+    /** The screen a tab opens on. */
+    fun Tab.root(): Screen = Screen.values().first { it.tab == this }
+
     /** The running game's companion, if it has one (com.boxxy.companion). */
     val companion = mutableStateOf<com.boxxy.companion.GameCompanion?>(null)
 
@@ -188,8 +198,8 @@ class BottomPanelState {
      *  controller is used here (a tap that hands it over must not light up
      *  whatever tile the highlight happens to rest on). */
     val touchMode = mutableStateOf(false)
-    /** Where the tab bar ends, in the window: touches down to here only change tab. */
-    var tabBarBottom = 0f
+    /** The tab bar, or the corner icons in its place, in the window: touches here only change tab. */
+    var tabArea = Rect.Zero
     /** Controller highlight, an index into the current screen's tiles. */
     val focus = mutableIntStateOf(0)
     val paused = mutableStateOf(false)
@@ -351,7 +361,7 @@ class BottomScreenPresentation(
              * focus; with nothing focusable, Android passes the press on. */
             isFocusable = false
             descendantFocusability = android.view.ViewGroup.FOCUS_BLOCK_DESCENDANTS
-            setContent { XemuTheme { BottomPanel(state, actions) } }
+            setContent { XemuTheme { PanelTheme(state.companion.value?.look) { BottomPanel(state, actions) } } }
         })
     }
 
@@ -376,7 +386,7 @@ class BottomScreenPresentation(
     /* A touch that wakes the panel is eaten whole, DOWN through UP, so the
      * tile under the finger is not pressed by the same touch. */
     private var swallowing = false
-    /* The touch so far is a tap below the tab bar. */
+    /* The touch so far is a tap outside the tab bar. */
     private var tap = false
     private var downX = 0f
     private var downY = 0f
@@ -385,7 +395,7 @@ class BottomScreenPresentation(
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             swallowing = actions.onPanelTouched()
-            tap = !swallowing && event.y > state.tabBarBottom
+            tap = !swallowing && !state.tabArea.contains(Offset(event.x, event.y))
             downX = event.x; downY = event.y
             /* Rearranging, a drag is not a swipe to another tab either. */
             if (tap && state.editing.value) actions.onPanelTapped()
@@ -450,13 +460,9 @@ private fun BottomPanel(state: BottomPanelState, actions: BottomPanelActions) {
     val dim = state.sleep.value == BottomPanelState.Sleep.DIM
     val here = state.controllerHere.value
     val statusAlpha = statusAlpha(state)
-    /* On the companion the hints come and go with the room below it; elsewhere they swap with the summary. */
+    /* Over the companion the hints fade; elsewhere they swap with the summary. */
     val hintsFade by animateFloatAsState(if (here) 1f else 0f,
-        when {
-            current != BottomPanelState.Tab.COMPANION -> snap()
-            here -> tween(HINTS_MS / 2, delayMillis = HINTS_MS / 2)     // once there is room for them
-            else -> tween(HINTS_MS / 3)                                 // gone before the edge gets there
-        }, label = "hints")
+        if (current != BottomPanelState.Tab.COMPANION) snap() else tween(HINTS_MS), label = "hints")
     /* Not the snapped value: that comes a frame late, over the summary. */
     val hintsAlpha = if (current == BottomPanelState.Tab.COMPANION) hintsFade else if (here) 1f else 0f
 
@@ -472,105 +478,196 @@ private fun BottomPanel(state: BottomPanelState, actions: BottomPanelActions) {
         border = if (here) BorderStroke(2.dp, scheme.primary) else null,
         modifier = Modifier.fillMaxSize(),
     ) {
-        Column(modifier = Modifier
-            .alpha(if (dim) 0.5f else 1f)
-            .padding(horizontal = 20.dp, vertical = 12.dp)) {
-            if (state.xboxLive.value.isNotEmpty()) {
-                XboxLiveLine(state.xboxLive.value)
-            }
-            if (state.editing.value) {
-                EditHeader(state, actions)
-            } else TabRow(
-                selectedTabIndex = shown,
-                containerColor = scheme.background,
-                modifier = Modifier.padding(top = 4.dp)
-                    .onGloballyPositioned { state.tabBarBottom = it.boundsInWindow().bottom },
-            ) {
-                tabs.forEachIndexed { i, t ->
-                    val companion = state.companion.value
-                    Tab(
-                        selected = shown == i,
-                        onClick = {
-                            if (t != state.screen.value.tab) actions.onSelectTab(t)
-                            actions.onPanelTapped()
-                        },
-                        icon = {
-                            Icon(
-                                painterResource(if (t == BottomPanelState.Tab.COMPANION && companion != null)
-                                                    companion.tabIcon else t.icon),
-                                contentDescription = if (t == BottomPanelState.Tab.COMPANION && companion != null)
-                                                         companion.tabTitle else t.title,
-                                modifier = Modifier.size(28.dp),
+        val look = state.companion.value?.look
+        Box(Modifier.fillMaxSize().alpha(if (dim) 0.5f else 1f)) {
+            Column(if (look == null) Modifier.padding(horizontal = 20.dp, vertical = 12.dp) else Modifier) {
+                /* A game with a view of its own has none of this: its pages fill the screen,
+                 * and the way between them is in the corner (CornerTabs). */
+                if (look == null) {
+                    if (state.xboxLive.value.isNotEmpty()) XboxLiveLine(state.xboxLive.value)
+                    if (state.editing.value) EditHeader(state, actions)
+                    else TabRow(
+                        selectedTabIndex = shown,
+                        containerColor = scheme.background,
+                        modifier = Modifier.padding(top = 4.dp)
+                            .onGloballyPositioned { state.tabArea = it.boundsInWindow() },
+                    ) {
+                        tabs.forEachIndexed { i, t ->
+                            Tab(
+                                selected = shown == i,
+                                onClick = { tabTapped(t, state, actions) },
+                                icon = { Icon(painterResource(t.icon), contentDescription = t.title,
+                                              modifier = Modifier.size(28.dp)) },
                             )
-                        },
-                    )
-                }
-            }
-            Spacer(Modifier.height(10.dp))
-
-            Box(Modifier.weight(1f).fillMaxWidth()) {
-            HorizontalPager(
-                state = pager,
-                /* A drag moves a tile in the editor, and turns the companion's map.
-                 * By the open tab, not [shown]: that would end a swipe on its way there. */
-                userScrollEnabled = !state.editing.value && current != BottomPanelState.Tab.COMPANION,
-                verticalAlignment = Alignment.Top,
-                modifier = Modifier.fillMaxSize(),
-            ) { page ->
-                val tab = tabs[page]
-                /* The page for the current tab shows its current screen; a
-                 * neighbour seen mid-swipe shows its root. */
-                val screen = if (tab == state.screen.value.tab) state.screen.value
-                             else when (tab) {
-                                 BottomPanelState.Tab.QUICK -> BottomPanelState.Screen.HOME
-                                 BottomPanelState.Tab.PERF -> BottomPanelState.Screen.PERF
-                                 BottomPanelState.Tab.COMPANION -> BottomPanelState.Screen.COMPANION
-                             }
-                val hintsHere = if (sliding && tab != current) last.leftHere else here
-                Column(modifier = Modifier.fillMaxSize()) {
-                    Column(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        when (screen) {
-                            BottomPanelState.Screen.HOME ->
-                                if (state.editing.value) EditQuick(state, actions)
-                                else HomeGrid(state, actions)
-                            BottomPanelState.Screen.CONFIRM_EXIT -> ConfirmExit(state, actions)
-                            BottomPanelState.Screen.PERF -> PerfView(state.perf.value)
-                            BottomPanelState.Screen.COMPANION -> state.companion.value?.Content()
-                            else -> SlotGrid(state, actions)
                         }
                     }
-                    /* What is below belongs to the page and slides with it.  The companion has no
-                     * status line: about half its space, for the hints' margin. */
-                    if (tab == BottomPanelState.Tab.COMPANION) Spacer(Modifier.height(9.dp))
-                    else StatusLine(state, if (state.editing.value) 0f else statusAlpha)
-                    if (tab == BottomPanelState.Tab.COMPANION) {
-                        /* The same room, opening and closing gradually: the companion fills what is left. */
-                        val room = animateFloatAsState(if (hintsHere) 1f else 0f, tween(HINTS_MS), label = "room")
-                        Box(Modifier.alpha(0f).clearAndSetSemantics {}.layout { m, c ->
-                            val p = m.measure(c)
-                            layout(p.width, (p.height * room.value).roundToInt()) { p.place(0, 0) }
-                        }) { ControllerHints(state) }
-                    } else if (hintsHere) {
-                        /* Room for the hints, which are drawn over the pages. */
-                        Box(Modifier.alpha(0f).clearAndSetSemantics {}) { ControllerHints(state) }
-                    } else if (tab == BottomPanelState.Tab.QUICK && !state.editing.value) {
-                        /* The Performance tab shows all of it; elsewhere, the summary. */
-                        Text(
-                            state.stats.value,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = scheme.onBackground.copy(alpha = 0.6f),
-                        )
+                    Spacer(Modifier.height(10.dp))
+                }
+
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    HorizontalPager(
+                        state = pager,
+                        /* A drag moves a tile in the editor, and turns the companion's map.
+                         * By the open tab, not [shown]: that would end a swipe on its way there. */
+                        userScrollEnabled = !state.editing.value && current != BottomPanelState.Tab.COMPANION,
+                        verticalAlignment = Alignment.Top,
+                        modifier = Modifier.fillMaxSize(),
+                    ) { page ->
+                        val tab = tabs[page]
+                        /* The page for the current tab shows its current screen; a
+                         * neighbour seen mid-swipe shows its root. */
+                        val screen = if (tab == state.screen.value.tab) state.screen.value
+                                     else when (tab) {
+                                         BottomPanelState.Tab.QUICK -> BottomPanelState.Screen.HOME
+                                         BottomPanelState.Tab.PERF -> BottomPanelState.Screen.PERF
+                                         BottomPanelState.Tab.COMPANION -> BottomPanelState.Screen.COMPANION
+                                     }
+                        if (screen == BottomPanelState.Screen.COMPANION) {
+                            state.companion.value?.Content(CORNER_TAB * (tabs.size - 1), HINTS_ROOM * hintsFade)
+                        } else {
+                            PanelPage(state, actions, screen, titled = look != null,
+                                      hints = if (sliding && tab != current) last.leftHere else here,
+                                      statusAlpha = statusAlpha)
+                        }
+                    }
+                    /* One for all tabs, so that they change with the tab rather than slide. */
+                    if (hintsAlpha > 0f && (!sliding || last.leftHere)) {
+                        Box(Modifier.align(Alignment.BottomStart).alpha(hintsAlpha)
+                                .then(if (look != null) Modifier.padding(PAGE_PADDING) else Modifier)) {
+                            ControllerHints(state)
+                        }
                     }
                 }
             }
-            /* One for all tabs, so that they change with the tab rather than slide. */
-            if (hintsAlpha > 0f && (!sliding || last.leftHere)) {
-                Box(Modifier.align(Alignment.BottomStart).alpha(hintsAlpha)) { ControllerHints(state) }
-            }
+            if (look != null && !state.editing.value) {
+                CornerTabs(state, actions, tabs, shown, Modifier.align(Alignment.TopEnd))
             }
         }
     }
 }
+
+/** A tab tapped: opened, and the controller handed over as for any tap (onPanelTapped). */
+private fun tabTapped(t: BottomPanelState.Tab, state: BottomPanelState, actions: BottomPanelActions) {
+    if (t != state.screen.value.tab) actions.onSelectTab(t)
+    actions.onPanelTapped()
+}
+
+/**
+ * The tabs of a game with a view of its own: small icons in the corner, over
+ * the page.  Each keeps its place, and the game's own is hidden while its view
+ * is open, so that only the ways out of it lie over it.
+ */
+@Composable
+private fun CornerTabs(state: BottomPanelState, actions: BottomPanelActions, tabs: List<BottomPanelState.Tab>,
+                       shown: Int, modifier: Modifier) {
+    val scheme = MaterialTheme.colorScheme
+    val companion = state.companion.value ?: return
+    Row(modifier.padding(top = 4.dp, end = 12.dp).onGloballyPositioned { state.tabArea = it.boundsInWindow() }) {
+        tabs.forEachIndexed { i, t ->
+            val game = t == BottomPanelState.Tab.COMPANION
+            val on = shown == i
+            val alpha by animateFloatAsState(if (!on) 0.6f else if (game) 0f else 1f, tween(HINTS_MS), label = "tab")
+            IconButton(onClick = { tabTapped(t, state, actions) }, enabled = !(on && game),
+                       modifier = Modifier.size(CORNER_TAB)) {
+                Icon(painterResource(if (game) companion.tabIcon else t.icon),
+                     contentDescription = if (game) companion.tabTitle else t.title,
+                     tint = scheme.primary, modifier = Modifier.size(26.dp).alpha(alpha))
+            }
+        }
+    }
+}
+
+/** One page other than the game's view: its content, and below it the status line and the summary. */
+@Composable
+private fun PanelPage(state: BottomPanelState, actions: BottomPanelActions, screen: BottomPanelState.Screen,
+                      titled: Boolean, hints: Boolean, statusAlpha: Float) {
+    val scheme = MaterialTheme.colorScheme
+    Column(Modifier.fillMaxSize().then(if (titled) Modifier.padding(PAGE_PADDING) else Modifier)) {
+        if (titled) {
+            /* In line with the corner icons.  A sub-screen's header is its title. */
+            val root = screen == state.run { screen.tab.root() }
+            if (state.editing.value) EditHeader(state, actions)
+            else if (root) PageTitle(screen.tab.title)
+            if (root) Spacer(Modifier.height(8.dp))
+        }
+        Column(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            when (screen) {
+                BottomPanelState.Screen.HOME ->
+                    if (state.editing.value) EditQuick(state, actions)
+                    else HomeGrid(state, actions)
+                BottomPanelState.Screen.CONFIRM_EXIT -> ConfirmExit(state, actions)
+                BottomPanelState.Screen.PERF -> PerfView(state.perf.value)
+                else -> SlotGrid(state, actions)
+            }
+        }
+        if (titled && screen == BottomPanelState.Screen.HOME && !state.editing.value &&
+            state.xboxLive.value.isNotEmpty()) XboxLiveLine(state.xboxLive.value, inset = 0.dp)
+        StatusLine(state, if (state.editing.value) 0f else statusAlpha)
+        if (hints) {
+            /* Room for the hints, which are drawn over the pages. */
+            Box(Modifier.alpha(0f).clearAndSetSemantics {}) { ControllerHints(state) }
+        } else if (screen.tab == BottomPanelState.Tab.QUICK && !state.editing.value) {
+            /* The Performance tab shows all of it; elsewhere, the summary. */
+            Text(
+                state.stats.value,
+                style = MaterialTheme.typography.labelMedium,
+                color = scheme.onBackground.copy(alpha = 0.6f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun PageTitle(title: String) {
+    Box(Modifier.height(TITLE_HEIGHT), contentAlignment = Alignment.CenterStart) {
+        Text(cased(title), style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+    }
+}
+
+/** The running game's look over the app's theme; none, the app's own. */
+@Composable
+private fun PanelTheme(look: PanelLook?, content: @Composable () -> Unit) {
+    if (look == null) { content(); return }
+    val base = MaterialTheme.colorScheme
+    val type = MaterialTheme.typography
+    /* The game's lettering, in the app's sizes. */
+    fun TextStyle.inLook(spacing: Float) = copy(fontFamily = look.text.fontFamily, fontWeight = look.text.fontWeight,
+                                                letterSpacing = look.text.letterSpacing * spacing)
+    MaterialTheme(
+        colorScheme = base.copy(
+            primary = look.accent, onPrimary = look.background,
+            background = look.background, onBackground = look.ink,
+            surface = look.background, onSurface = look.ink,
+            surfaceVariant = look.accent.copy(alpha = 0.35f).compositeOver(look.background), onSurfaceVariant = look.ink,
+            secondaryContainer = look.accent.copy(alpha = 0.25f).compositeOver(look.background),
+            onSecondaryContainer = look.ink,
+            outline = look.accent.copy(alpha = 0.7f).compositeOver(look.background),
+        ),
+        typography = type.copy(
+            titleMedium = type.titleMedium.inLook(1f),
+            titleSmall = type.titleSmall.copy(fontSize = 12.sp).inLook(0.3f),
+            bodyMedium = type.bodyMedium.inLook(0.25f),
+            labelMedium = type.labelMedium.inLook(0.35f),
+            labelSmall = type.labelSmall.inLook(0.35f),
+        ),
+        shapes = MaterialTheme.shapes.copy(small = RoundedCornerShape(4.dp), medium = RoundedCornerShape(5.dp)),
+    ) { CompositionLocalProvider(LocalCaps provides look.caps, LocalInLook provides true, content = content) }
+}
+
+/** The running game writes its screens in capitals. */
+private val LocalCaps = staticCompositionLocalOf { false }
+
+/** The panel wears the running game's look. */
+private val LocalInLook = staticCompositionLocalOf { false }
+
+@Composable
+private fun cased(s: String) = if (LocalCaps.current) s.uppercase() else s
+
+private val CORNER_TAB = 48.dp
+private val TITLE_HEIGHT = 40.dp
+private val PAGE_PADDING = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 12.dp)
+/** What the controller hints take at the bottom of the game's view. */
+private val HINTS_ROOM = 24.dp
 
 private const val HINTS_MS = 250
 
@@ -662,7 +759,7 @@ private fun KeyChips(keys: List<String>) {
 }
 
 @Composable
-private fun XboxLiveLine(status: String) {
+private fun XboxLiveLine(status: String, inset: Dp = 16.dp) {
     val parts = status.split('\t')
     val state = parts.getOrElse(0) { "" }
     val who = parts.getOrElse(1) { "" }
@@ -676,7 +773,7 @@ private fun XboxLiveLine(status: String) {
     }
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 6.dp),
+        modifier = Modifier.fillMaxWidth().padding(start = inset, end = inset, top = 6.dp),
     ) {
         Canvas(Modifier.size(10.dp)) { drawCircle(dot) }
         Spacer(Modifier.width(10.dp))
@@ -761,7 +858,7 @@ private fun EditHeader(state: BottomPanelState, actions: BottomPanelActions) {
     Row(verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.fillMaxWidth().padding(top = 4.dp, start = 4.dp)) {
         Text(
-            "Drag to rearrange",
+            cased("Drag to rearrange"),
             style = MaterialTheme.typography.titleMedium,
             color = MaterialTheme.colorScheme.primary,
             modifier = Modifier.weight(1f),
@@ -959,18 +1056,19 @@ private fun SubScreenHeader(
 ) {
     /* Back at the top left, as an arrow -- where Android (and Boxxy's own
      * Settings) put it; a "Back" word at the right did not read as a button. */
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        IconButton(onClick = onBack, enabled = enabled) {
+    val inLook = LocalInLook.current      // then level with the corner icons, the arrow itself at the margin
+    Row(if (inLook) Modifier.height(TITLE_HEIGHT) else Modifier, verticalAlignment = Alignment.CenterVertically) {
+        IconButton(onClick = onBack, enabled = enabled, modifier = if (inLook) Modifier.offset(x = (-12).dp) else Modifier) {
             Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Back")
         }
         Text(
-            title,
+            cased(title),
             style = MaterialTheme.typography.titleMedium,
             color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.weight(1f),
+            modifier = Modifier.weight(1f).then(if (inLook) Modifier.offset(x = (-12).dp) else Modifier),
         )
     }
-    Spacer(Modifier.height(4.dp))
+    Spacer(Modifier.height(if (inLook) 8.dp else 4.dp))
 }
 
 @Composable
@@ -1021,7 +1119,7 @@ private fun PerfView(p: PerfSnapshot) {
                         modifier = Modifier.weight(1f),
                     ) {
                         Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
-                            Text(label, style = MaterialTheme.typography.labelSmall,
+                            Text(cased(label), style = MaterialTheme.typography.labelSmall,
                                  color = scheme.onSurface.copy(alpha = 0.65f))
                             Text(value, style = MaterialTheme.typography.titleMedium)
                         }
@@ -1198,7 +1296,7 @@ private fun PanelTile(
                      modifier = Modifier.size(28.dp).padding(bottom = 4.dp))
             }
             Text(
-                label,
+                cased(label),
                 style = MaterialTheme.typography.titleSmall,
                 textAlign = TextAlign.Center,
                 color = scheme.onSurface.copy(alpha = if (dim) 0.45f else 1f),

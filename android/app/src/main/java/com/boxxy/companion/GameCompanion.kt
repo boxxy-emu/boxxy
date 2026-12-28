@@ -3,15 +3,25 @@ package com.boxxy.companion
 import android.content.Context
 import androidx.annotation.DrawableRes
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.Dp
 import com.boxxy.NativeInterface
 import com.boxxy.companion.halo.HaloCompanion
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * A game companion: a tab of its own on the lower screen, for one game, that
- * follows the game as it runs (Halo's map is the first).  It takes most of the
- * lower screen and is styled after its game.
+ * The colours and lettering of a game's own screens, for the lower screen's
+ * other pages (quick actions, performance) while that game runs: they read as
+ * parts of the game's view rather than as an app around it.
+ */
+class PanelLook(val background: Color, val accent: Color, val ink: Color, val text: TextStyle, val caps: Boolean)
+
+/**
+ * A game companion: a page of its own on the lower screen, for one game, that
+ * follows the game as it runs (Halo's map is the first).  It fills the lower
+ * screen and is styled after its game.
  *
  * The emulation activity creates one for the running game (see [forGame]),
  * starts it once emulation runs and stops it when the activity goes.  A
@@ -22,13 +32,19 @@ interface GameCompanion {
     /** Short name for the tab's accessibility label, e.g. "Map". */
     val tabTitle: String
     @get:DrawableRes val tabIcon: Int
+    /** The game's own look, which the whole lower screen takes on while it runs. */
+    val look: PanelLook
 
     fun start()
     fun stop()
 
-    /** The tab's content; fills the space it is given. */
+    /**
+     * The game's view: the whole lower screen, edge to edge.  The way to the
+     * other pages is drawn over its top right corner, [corner] wide, and the
+     * controller hints over its last [bottom].
+     */
     @Composable
-    fun Content()
+    fun Content(corner: Dp, bottom: Dp)
 
     companion object {
         /** The companion for a game, by its per-game settings key ("t" + title ID). */
