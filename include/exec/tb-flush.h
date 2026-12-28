@@ -33,6 +33,13 @@ void tb_flush__exclusive_or_serial(void);
  */
 void queue_tb_flush(CPUState *cs);
 
+#if defined(__ANDROID__) || defined(ANDROID)
+/* A state load that keeps the translated code it does not change: begin with
+ * the CPUs stopped, before RAM is touched; end before they run again. */
+bool tb_load_keep_begin(void);
+void tb_load_keep_end(void);
+#endif
+
 void tcg_flush_jmp_cache(CPUState *cs);
 
 #endif /* _TB_FLUSH_H_ */

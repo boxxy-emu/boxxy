@@ -45,6 +45,9 @@
 #include "accel/accel-cpu-ops.h"
 #include "accel/tcg/cpu-ops.h"
 #include "internal-common.h"
+#if defined(__ANDROID__) || defined(ANDROID)
+#include <sys/system_properties.h>
+#endif
 
 
 struct TCGState {
@@ -96,8 +99,22 @@ static void tcg_vm_change_state(void *opaque, bool running, RunState state)
          * vm_stop() has just stopped all cpus, so we are exclusive.
          */
         assert(!running);
+#if defined(__ANDROID__) || defined(ANDROID)
+        /* Or keep what the load leaves as it is (tb_load_keep_end()).
+         * debug.xemu.load_keep_code=0 flushes as before. */
+        char v[PROP_VALUE_MAX];
+        if (!(__system_property_get("debug.xemu.load_keep_code", v) > 0 &&
+              v[0] == '0') && tb_load_keep_begin()) {
+            return;
+        }
+#endif
         tb_flush__exclusive_or_serial();
     }
+#if defined(__ANDROID__) || defined(ANDROID)
+    if (running) {
+        tb_load_keep_end();
+    }
+#endif
 }
 #endif
 

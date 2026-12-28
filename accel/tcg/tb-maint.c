@@ -39,6 +39,8 @@
 #define runstate_is_running()  true
 #else
 #include "system/runstate.h"
+#include "system/memory.h"
+#include "qemu/timer.h"
 #endif
 #include "trace.h"
 
@@ -822,6 +824,124 @@ void tb_flush__exclusive_or_serial(void)
     qatomic_inc(&tb_ctx.tb_flush_count);
     qemu_plugin_flush_cb();
 }
+
+#if !defined(CONFIG_USER_ONLY) && (defined(__ANDROID__) || defined(ANDROID))
+static void tb_phys_invalidate__locked(TranslationBlock *tb);
+
+/*
+ * Loading a state: keep the translated code the state does not change.
+ *
+ * A load rewrites all of RAM behind the usual checks, so upstream drops every
+ * block -- and a game reloaded from its own save then translates the same code
+ * all over again, in its first frame.  Instead, keep a copy of each page with
+ * code on it before the load; before the CPU runs again, compare, and drop only
+ * the blocks whose own bytes changed.  What wrote them does not matter.
+ */
+typedef struct LoadKeepPage {
+    tb_page_addr_t addr;
+    uint8_t data[];
+} LoadKeepPage;
+
+static GPtrArray *load_keep_pages;      /* not NULL: a load is under way */
+
+static void load_keep_walk(int level, void **lp, tb_page_addr_t index)
+{
+    if (*lp == NULL) {
+        return;
+    }
+    for (int i = 0; i < V_L2_SIZE; ++i) {
+        if (level > 0) {
+            load_keep_walk(level - 1, (void **)*lp + i,
+                           index | ((tb_page_addr_t)i << (level * V_L2_BITS)));
+        } else if (((PageDesc *)*lp)[i].first_tb) {
+            LoadKeepPage *k = g_malloc(sizeof(*k) + TARGET_PAGE_SIZE);
+            k->addr = (index | i) << TARGET_PAGE_BITS;
+            memcpy(k->data, qemu_map_ram_ptr(NULL, k->addr), TARGET_PAGE_SIZE);
+            g_ptr_array_add(load_keep_pages, k);
+        }
+    }
+}
+
+/* The CPUs are stopped and RAM is still as the blocks were made from.  False:
+ * nothing is kept, flush. */
+bool tb_load_keep_begin(void)
+{
+    if (load_keep_pages) {
+        return true;        /* loaded again before running: the copies still hold */
+    }
+    /* Dropped blocks only give their space back in a flush. */
+    if (tcg_code_size() > tcg_code_capacity() / 4) {
+        return false;
+    }
+    load_keep_pages = g_ptr_array_new_with_free_func(g_free);
+    for (int i = 0; i < v_l1_size; i++) {
+        load_keep_walk(v_l2_levels, l1_map + i,
+                       (tb_page_addr_t)i << (v_l1_shift));
+    }
+    return true;
+}
+
+/* The CPUs are about to run. */
+void tb_load_keep_end(void)
+{
+    extern uint32_t xemu_ic_generation;
+    g_autoptr(GPtrArray) pages = g_steal_pointer(&load_keep_pages);
+    int64_t t0 = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+    unsigned changed = 0, kept = 0, dropped = 0;
+    CPUState *cpu;
+
+    if (!pages) {
+        return;
+    }
+    for (unsigned i = 0; i < pages->len; i++) {
+        LoadKeepPage *k = g_ptr_array_index(pages, i);
+        const uint8_t *now = qemu_map_ram_ptr(NULL, k->addr);
+        bool same = memcmp(k->data, now, TARGET_PAGE_SIZE) == 0;
+        struct page_collection *set =
+            page_collection_lock(k->addr, k->addr + TARGET_PAGE_SIZE - 1);
+        PageDesc *p = page_find(k->addr >> TARGET_PAGE_BITS);
+        TranslationBlock *tb;
+        PageForEachNext n;
+
+        changed += !same;
+        PAGE_FOR_EACH_TB(k->addr, k->addr, p, tb, n) {
+            if (!same) {
+                /* The part of the block on this page. */
+                unsigned first = tb_page_addr0(tb) & ~TARGET_PAGE_MASK;
+                unsigned last = first + tb->size - 1;
+                if (n == 0) {
+                    last = MIN(last, TARGET_PAGE_SIZE - 1);
+                } else {
+                    first = 0;
+                    last &= ~TARGET_PAGE_MASK;
+                }
+                if (memcmp(k->data + first, now + first, last - first + 1)) {
+                    tb_phys_invalidate__locked(tb);
+                    dropped++;
+                    continue;
+                }
+            }
+            kept++;
+        }
+        /* The load may have marked the page dirty, which ends its protection. */
+        if (p->first_tb) {
+            tlb_protect_code(k->addr);
+        } else {
+            tlb_unprotect_code(k->addr);
+        }
+        page_collection_unlock(set);
+    }
+    xemu_ic_generation++;
+    CPU_FOREACH(cpu) {
+        tcg_flush_jmp_cache(cpu);
+    }
+    fprintf(stderr, "load: translated code kept: %u blocks, %u dropped "
+            "(%u of %u pages changed) in %.1f ms | cache %zu of %zu MB\n",
+            kept, dropped, changed, pages->len,
+            (qemu_clock_get_us(QEMU_CLOCK_REALTIME) - t0) / 1000.0,
+            tcg_code_size() >> 20, tcg_code_capacity() >> 20);
+}
+#endif
 
 static void do_tb_flush(CPUState *cpu, run_on_cpu_data tb_flush_count)
 {

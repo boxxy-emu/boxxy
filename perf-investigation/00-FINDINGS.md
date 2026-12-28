@@ -6411,3 +6411,47 @@ already making had its camera set up. So when a load changed a mod, the screen
 keeps its last picture for 2 flips (at most 500 ms). Display frames with the
 old HUD per load of slot 5, filmed at 60 fps, 3 loads each: 18, 14, 9 before;
 0, 0, 0 after.
+
+---
+
+## DH. THE FREEZE AFTER LOADING A STATE: 330 -> 200 ms (2026-12-27)
+
+Two costs, measured on the Thor in Halo.
+
+**Translated code.** Every load flushed all translation blocks, and the game
+stuttered while translating them again. Now every page with TBs is copied
+before the load and compared after it (`tb_load_keep_begin/end`, tb-maint.c);
+only blocks whose own bytes changed are dropped. Between saves of a game that
+has run a little, 0 of 20-50k blocks are dropped (Halo 2: 158-285), for 2-8 ms.
+`debug.xemu.load_keep_code 0` restores the flush; so does a code cache over a
+quarter full. Blocks translated again after a load: slot 1 ~9,700 -> ~130,
+slot 5 ~18,900 -> ~2,050; slot 1's second slow frame (66 ms) is gone.
+
+**The disk.** Of a ~170 ms load, RAM and devices were 25-38 ms and
+`bdrv_all_goto_snapshot` 130-157: qcow2 changed the refcount of every cluster
+one by one, twice. `update_slice_refcount` does runs of adjacent clusters.
+
+| | before: load / longest frame | after |
+|---|---|---|
+| slot 1, second load | 167-175 / 319-334 ms | 59-65 / 184-201 ms |
+| slot 5, second load | 170-176 / 301-317 ms | 48-53 / 168-202 ms |
+| slot 6 | 189-203 / 334-369 ms | 49-68 / 201-202 ms |
+| slot 8 | 181-190 / 368-369 ms | 46-63 / 201 ms |
+
+"Before" is the build that already kept the code, two launches of each build,
+alternated. The ~50 ms frames after slot 5 are Halo's own and are unchanged.
+
+Limits: the first load of a session gains least (nothing translated, or most
+of it dropped: Halo 15k blocks in 24 ms, KOTOR 35k in 49 ms). About 130 ms of
+the longest frame is after the load itself and is not explained.
+
+**Disk checks** (host `qemu-img`, old code against new): 48 random histories,
+1,055 snapshot operations, clusters 512 B-2 MB: same contents, clean checks,
+differences only in freed clusters. Killed after every write of a rewind (18
+images): same as the old code, nothing lost, all repairable.
+
+**Trap:** a force-stop leaves the HDD marked dirty with stale refcounts
+(lazy-refcounts, CB), some of them too low; the next open rebuilds them. The
+too-low ones were only seen with the new code (110 and 55 clusters, against 0
+in two old runs), which writes the cached counts at other moments. Every such
+image repaired to "No errors".
