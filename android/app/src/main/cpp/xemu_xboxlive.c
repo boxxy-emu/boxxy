@@ -41,6 +41,8 @@
 #define MAX_KDCS   8
 /* Silence this long after the last reply from Xbox Live reads as offline. */
 #define QUIET_MS   (90 * 1000)
+/* A sign-in request unanswered for this long is no longer "signing in". */
+#define REQUEST_MS (30 * 1000)
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct {
@@ -49,6 +51,7 @@ static struct {
     int user_error;             /* its KRB-ERROR code, 0 if none */
     char pending[64];           /* account of the latest user AS-REQ */
     int64_t last_reply_ms;      /* last datagram from an Xbox Live server */
+    int64_t last_request_ms;    /* last sign-in request sent, any account's */
     uint32_t kdcs[MAX_KDCS];    /* addresses that answered Kerberos */
     int nkdcs;
 } g;
@@ -174,12 +177,14 @@ static int der_int_field(Der seq, unsigned k)
 
 /*
  * The console's own account (the machine, signed in first) as opposed to a
- * user's.  Insignia names machines after the console (realm MACS...), users
- * after their gamertag.
+ * user's.  Users are named after their gamertag, the machine after its serial
+ * number: SN.<number>@insignia.live when asking, SN.<number>/insignia.live
+ * in the answer, both in the realm passport.net (seen 2026-12-28).
  */
-static bool is_machine(const char *realm)
+static bool is_machine(const char *cname, const char *realm)
 {
-    return strstr(realm, "MACS") || strstr(realm, "macs");
+    return strncmp(cname, "SN.", 3) == 0 ||
+           strstr(realm, "MACS") || strstr(realm, "macs");
 }
 
 static void on_kerberos(int outbound, uint32_t addr, const uint8_t *data,
@@ -200,7 +205,8 @@ static void on_kerberos(int outbound, uint32_t addr, const uint8_t *data,
             der_principal_field(reqbody, 1, cname, sizeof(cname));
             der_string_field(reqbody, 2, realm, sizeof(realm));
             LOGI("kerberos: sign-in request for %s@%s", cname, realm);
-            if (cname[0] && !is_machine(realm)) {
+            g.last_request_ms = now_ms();
+            if (cname[0] && !is_machine(cname, realm)) {
                 snprintf(g.pending, sizeof(g.pending), "%s", cname);
             }
         }
@@ -209,7 +215,7 @@ static void on_kerberos(int outbound, uint32_t addr, const uint8_t *data,
         der_string_field(seq, 3, realm, sizeof(realm));
         der_principal_field(seq, 4, cname, sizeof(cname));
         LOGI("kerberos: signed in %s@%s", cname, realm);
-        if (cname[0] && !is_machine(realm)) {
+        if (cname[0] && !is_machine(cname, realm)) {
             snprintf(g.user, sizeof(g.user), "%s", cname);
             g.user_ok = true;
             g.user_error = 0;
@@ -414,18 +420,15 @@ static void schedule_account_read(void)
     }
 }
 
-static int64_t g_start_ms;
-
 void xemu_xboxlive_install(void)
 {
-    g_start_ms = now_ms();
     slirp_android_set_udp_tap(udp_tap);
 }
 
 /*
  * "state\taccount\taccounts": state is online (Xbox Live answering),
- * connecting (not heard from yet, early on), offline, or error:<kerberos
- * code>; account the gamertag signed in, as named by a sign-in seen this
+ * connecting (a sign-in sent and not answered yet), idle (the game is not
+ * using Xbox Live: most never do), or error:<kerberos code>; account the gamertag signed in, as named by a sign-in seen this
  * session or else the console's first account; accounts how many the
  * console has.  Polled once a second.
  */
@@ -444,10 +447,11 @@ void xemu_xboxlive_status(char *buf, size_t n)
         state = err;
     } else if (g.last_reply_ms && t - g.last_reply_ms < QUIET_MS) {
         state = "online";
-    } else if (!g.last_reply_ms && t - g_start_ms < 60 * 1000) {
+    } else if (g.last_request_ms > g.last_reply_ms &&
+               t - g.last_request_ms < REQUEST_MS) {
         state = "connecting";
     } else {
-        state = "offline";
+        state = "idle";
     }
     const char *who = g.user[0] ? g.user :
                       g.pending[0] ? g.pending :

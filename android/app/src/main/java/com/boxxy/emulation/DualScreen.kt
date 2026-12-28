@@ -769,7 +769,9 @@ private fun XboxLiveLine(status: String, inset: Dp = 16.dp) {
         state == "online" -> Color(0xFF6CC24A) to "Connected"
         state == "connecting" -> Color(0xFFFFB300) to "Signing in\u2026"
         state.startsWith("error") -> scheme.error to "Sign-in refused"
-        else -> scheme.onBackground.copy(alpha = 0.35f) to "Not connected"
+        /* The game isn't online: most never are, so this is no fault. */
+        else -> scheme.onBackground.copy(alpha = 0.35f) to
+            if (who.isNotEmpty()) "Account ready" else ""
     }
     Row(
         verticalAlignment = Alignment.CenterVertically,
