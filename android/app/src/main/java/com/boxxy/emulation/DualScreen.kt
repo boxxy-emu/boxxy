@@ -70,6 +70,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
@@ -91,6 +92,8 @@ import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.setViewTreeLifecycleOwner
 import androidx.lifecycle.setViewTreeViewModelStoreOwner
@@ -123,7 +126,8 @@ import kotlinx.coroutines.launch
  *    each event either to the guest or to panel navigation, depending on
  *    [BottomPanelState.controllerHere].  Handing it over pauses the game (the
  *    player is not driving it anyway); handing it back restores the pause
- *    state it had.  A tap on a tile hands it over; changing tab does not.
+ *    state it had.  A tap hands it over, on a tab too; only the companion,
+ *    which is used while playing, leaves it with the game.
  */
 
 /** One tick of the numbers the top-screen performance overlay shows. */
@@ -308,8 +312,9 @@ interface BottomPanelActions {
     /** Any touch on the panel.  True when it only woke the panel, in which
      *  case the gesture is swallowed rather than pressing whatever is under it. */
     fun onPanelTouched(): Boolean
-    /** A tap on the panel below the tab bar, just before what it hits is
-     *  pressed: the controller goes to the panel.  Not a swipe to another tab. */
+    /** A tap on the panel, just before what it hits is pressed, or on a tab,
+     *  just after it opens: the controller goes to the panel, unless that shows
+     *  the companion.  Not a swipe to another tab. */
     fun onPanelTapped()
     /** From the exit confirmation: leave, or go back to the Quick tab. */
     fun onConfirmExit(exit: Boolean)
@@ -441,10 +446,26 @@ private fun BottomPanel(state: BottomPanelState, actions: BottomPanelActions) {
     }
     /* Where a slide or swipe is heading, so the rest changes with the tab, not after it. */
     val shown = if (dragged || swiped) pager.targetPage else tabs.indexOf(current).coerceAtLeast(0)
-    val onCompanion = tabs.getOrNull(shown) == BottomPanelState.Tab.COMPANION
 
     val dim = state.sleep.value == BottomPanelState.Sleep.DIM
     val here = state.controllerHere.value
+    val statusAlpha = statusAlpha(state)
+    /* On the companion the hints come and go with the room below it; elsewhere they swap with the summary. */
+    val hintsFade by animateFloatAsState(if (here) 1f else 0f,
+        when {
+            current != BottomPanelState.Tab.COMPANION -> snap()
+            here -> tween(HINTS_MS / 2, delayMillis = HINTS_MS / 2)     // once there is room for them
+            else -> tween(HINTS_MS / 3)                                 // gone before the edge gets there
+        }, label = "hints")
+    /* Not the snapped value: that comes a frame late, over the summary. */
+    val hintsAlpha = if (current == BottomPanelState.Tab.COMPANION) hintsFade else if (here) 1f else 0f
+
+    /* A tap can open a tab and bring the button hints at once.  The page
+     * sliding away keeps the room it had, or it would shrink in full view. */
+    val last = remember { LastTab(current, here) }
+    if (last.tab != current) { last.tab = current; last.leftHere = last.here }
+    last.here = here
+    val sliding = !dragged && !swiped && pager.settledPage != tabs.indexOf(current)
     Surface(
         color = scheme.background,
         /* While the controller drives the panel, a frame round the whole screen says so. */
@@ -469,7 +490,10 @@ private fun BottomPanel(state: BottomPanelState, actions: BottomPanelActions) {
                     val companion = state.companion.value
                     Tab(
                         selected = shown == i,
-                        onClick = { if (t != state.screen.value.tab) actions.onSelectTab(t) },
+                        onClick = {
+                            if (t != state.screen.value.tab) actions.onSelectTab(t)
+                            actions.onPanelTapped()
+                        },
                         icon = {
                             Icon(
                                 painterResource(if (t == BottomPanelState.Tab.COMPANION && companion != null)
@@ -484,13 +508,14 @@ private fun BottomPanel(state: BottomPanelState, actions: BottomPanelActions) {
             }
             Spacer(Modifier.height(10.dp))
 
+            Box(Modifier.weight(1f).fillMaxWidth()) {
             HorizontalPager(
                 state = pager,
                 /* A drag moves a tile in the editor, and turns the companion's map.
                  * By the open tab, not [shown]: that would end a swipe on its way there. */
                 userScrollEnabled = !state.editing.value && current != BottomPanelState.Tab.COMPANION,
                 verticalAlignment = Alignment.Top,
-                modifier = Modifier.weight(1f).fillMaxWidth(),
+                modifier = Modifier.fillMaxSize(),
             ) { page ->
                 val tab = tabs[page]
                 /* The page for the current tab shows its current screen; a
@@ -501,34 +526,58 @@ private fun BottomPanel(state: BottomPanelState, actions: BottomPanelActions) {
                                  BottomPanelState.Tab.PERF -> BottomPanelState.Screen.PERF
                                  BottomPanelState.Tab.COMPANION -> BottomPanelState.Screen.COMPANION
                              }
+                val hintsHere = if (sliding && tab != current) last.leftHere else here
                 Column(modifier = Modifier.fillMaxSize()) {
-                    when (screen) {
-                        BottomPanelState.Screen.HOME ->
-                            if (state.editing.value) EditQuick(state, actions)
-                            else HomeGrid(state, actions)
-                        BottomPanelState.Screen.CONFIRM_EXIT -> ConfirmExit(state, actions)
-                        BottomPanelState.Screen.PERF -> PerfView(state.perf.value)
-                        BottomPanelState.Screen.COMPANION -> state.companion.value?.Content()
-                        else -> SlotGrid(state, actions)
+                    Column(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        when (screen) {
+                            BottomPanelState.Screen.HOME ->
+                                if (state.editing.value) EditQuick(state, actions)
+                                else HomeGrid(state, actions)
+                            BottomPanelState.Screen.CONFIRM_EXIT -> ConfirmExit(state, actions)
+                            BottomPanelState.Screen.PERF -> PerfView(state.perf.value)
+                            BottomPanelState.Screen.COMPANION -> state.companion.value?.Content()
+                            else -> SlotGrid(state, actions)
+                        }
+                    }
+                    /* What is below belongs to the page and slides with it.  The companion has no
+                     * status line: about half its space, for the hints' margin. */
+                    if (tab == BottomPanelState.Tab.COMPANION) Spacer(Modifier.height(9.dp))
+                    else StatusLine(state, if (state.editing.value) 0f else statusAlpha)
+                    if (tab == BottomPanelState.Tab.COMPANION) {
+                        /* The same room, opening and closing gradually: the companion fills what is left. */
+                        val room = animateFloatAsState(if (hintsHere) 1f else 0f, tween(HINTS_MS), label = "room")
+                        Box(Modifier.alpha(0f).clearAndSetSemantics {}.layout { m, c ->
+                            val p = m.measure(c)
+                            layout(p.width, (p.height * room.value).roundToInt()) { p.place(0, 0) }
+                        }) { ControllerHints(state) }
+                    } else if (hintsHere) {
+                        /* Room for the hints, which are drawn over the pages. */
+                        Box(Modifier.alpha(0f).clearAndSetSemantics {}) { ControllerHints(state) }
+                    } else if (tab == BottomPanelState.Tab.QUICK && !state.editing.value) {
+                        /* The Performance tab shows all of it; elsewhere, the summary. */
+                        Text(
+                            state.stats.value,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = scheme.onBackground.copy(alpha = 0.6f),
+                        )
                     }
                 }
             }
-
-            /* The companion has no status line: about half its space, for the hints' margin. */
-            if (onCompanion) Spacer(Modifier.height(9.dp))
-            else StatusLine(state, hidden = state.editing.value)
-            if (here) {
-                ControllerHints(state)
-            } else if (tabs.getOrNull(shown) == BottomPanelState.Tab.QUICK && !state.editing.value) {
-                /* The Performance tab shows all of it; elsewhere, the summary. */
-                Text(
-                    state.stats.value,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = scheme.onBackground.copy(alpha = 0.6f),
-                )
+            /* One for all tabs, so that they change with the tab rather than slide. */
+            if (hintsAlpha > 0f && (!sliding || last.leftHere)) {
+                Box(Modifier.align(Alignment.BottomStart).alpha(hintsAlpha)) { ControllerHints(state) }
+            }
             }
         }
     }
+}
+
+private const val HINTS_MS = 250
+
+/** The tab last drawn, whether the controller was on the panel then, and
+ *  whether it was when the tab before it was left. */
+private class LastTab(var tab: BottomPanelState.Tab, var here: Boolean) {
+    var leftHere = here
 }
 
 /**
@@ -537,8 +586,19 @@ private fun BottomPanel(state: BottomPanelState, actions: BottomPanelActions) {
  * ("Loading slot 3\u2026"), until its result replaces it.
  */
 @Composable
-private fun StatusLine(state: BottomPanelState, hidden: Boolean = false) {
+private fun StatusLine(state: BottomPanelState, alpha: Float) {
     val scheme = MaterialTheme.colorScheme
+    Text(
+        state.status.value ?: " ",
+        style = MaterialTheme.typography.bodyMedium,
+        color = if (state.statusIsError.value) scheme.error else scheme.onBackground,
+        modifier = Modifier.alpha(alpha),
+    )
+}
+
+/** How visible the status is.  Kept outside the pages, so that opening a tab does not show an old one again. */
+@Composable
+private fun statusAlpha(state: BottomPanelState): Float {
     val text = state.status.value
     val busy = state.busy.value
     var shown by remember { mutableStateOf(false) }
@@ -550,12 +610,7 @@ private fun StatusLine(state: BottomPanelState, hidden: Boolean = false) {
         }
     }
     val alpha by animateFloatAsState(if (shown) 1f else 0f, tween(durationMillis = 400), label = "status")
-    Text(
-        text ?: " ",
-        style = MaterialTheme.typography.bodyMedium,
-        color = if (state.statusIsError.value) scheme.error else scheme.onBackground,
-        modifier = Modifier.alpha(if (hidden) 0f else alpha),
-    )
+    return alpha
 }
 
 /**

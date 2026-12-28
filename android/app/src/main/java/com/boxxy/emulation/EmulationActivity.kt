@@ -2694,6 +2694,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
     }
 
     private fun activatePanelFocus() {
+        pausedByTap = false        // a press of its own, not the tap that brought the controller here
         val i = panelState.focus.intValue
         /* The same press feedback a tap gets: the tile's pulse and a tick. */
         panelState.pulse(panelState.screen.value, i)
