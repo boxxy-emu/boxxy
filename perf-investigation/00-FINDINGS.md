@@ -6487,3 +6487,58 @@ on a charge. The game shows one health bar less than full at 0.93: it rounds dow
 A vehicle's condition is its own health, +0x90 in the vehicle object (the game
 draws 8 segments and a wrench under its name); a weapon's heat is +0x1EC. The
 damaged state of a vehicle has not been seen on screen.
+
+## DJ. REPLACEMENT TEXTURES (SHARP HUD): NO MEASURABLE COST, AND A PGO TRAP (2026-12-27)
+
+A mod can give larger images for a game's textures (`vk/texture-replace.c`),
+recognised by size, format and a hash of their contents. The hash is only taken
+when a texture is uploaded, so nothing is added to a bind that finds its image.
+
+**Cost.** Halo slot 3, 3x, mod off / on / on / off in four launches, 12 s each,
+from schedstat: NV2A thread 1186 / 1185 / 1196 / 1194 ms, vCPU 3694 / 3681 /
+3696 / 3692 ms; GPU busy about 20% in all four.
+
+**The trap.** The first version called `create_texture()` again from a helper
+when an image had to change size. Being recursive, it was no longer inlined into
+`pgraph_vk_bind_textures()`, both lost their profile, and the file's `.text.hot`
+went from 0x21e0 to 0x318 bytes, with no warning. Taking the function's address
+did the same. Calling back through a volatile pointer to the public entry point,
+and keeping the new code in `noinline` helpers without new branches in the hot
+function, brought it back (0x2204). To check an edit to a hot file, compare
+`llvm-objdump -h` `.text.hot` and `llvm-nm -S` before and after. What the lost
+profile would have cost was not measured.
+
+**Halo's images** (tag `ui\hud\bitmaps\combined\...`): panels, icons and ammo
+marks are swizzled AY8 or A8Y8, 32 to 256 texels wide. `hud_ammo_meters` holds in
+its luminance the order in which marks go out, so a redrawn mark must keep one
+value all over.
+
+Changing an image's size while it is in use (the texture's memory now holds
+another picture) did not come up in play over five save states; it was tested by
+forcing it 32 times in a throwaway build.
+
+`hud_unit_meters` works the same way for shields, health and vehicle condition.
+Where its luminance is 0 the game takes a mark for a full one, so the value has
+to reach a little beyond each mark, or the soft edge of an empty one shows.
+Every HUD image can be read from the disc's level files (zlib after the first
+2048 bytes; the pixels' file offset is at +24 in the bitmap's record), and equals
+what the game holds in memory.
+
+`hud_ammo_meters` holds the plasma weapons' heat gauge too (the wedge at 0,62).
+The same rule applies: left as the game's own image, enlarged with soft edges, it
+drew dark lines beside the grid whenever the weapon was hot. An image with meters
+in it needs every part redrawn, with the value carried past its edges.
+
+The reticles, the tracker's dots and sweep and a few others are DXT1 or DXT3, not
+AY8/A8Y8. The renderer already unpacks those to four channels, so their
+replacements are given as four channels; the hash is taken over the compressed
+bytes. The on-screen messages' words are drawn with the game's font (`ui\large_ui`
+and others), whose letters are not an ordinary HUD image, so they stay as they are;
+the button discs, sticks and triggers in `hud_msg_icons` are images and are redrawn.
+
+**Cost with all 67 images** (slot 3, 3x, on / off / on, 9.3 s each, schedstat and
+clock both read on the device): NV2A thread 101.3 / 100.7 / 99.5 ms per second,
+vCPU 333 / 317 / 330, 30 fps in all. The vCPU difference has the opposite sign in
+an earlier off / on / off set (3930 / 3800 / 3990 ms in 12 s), so it is noise.
+That earlier set, from `/proc/.../stat`, showed the NV2A thread at 1290 / 710 /
+1270 ms, a saving that was not there: use schedstat, not utime+stime, for it.

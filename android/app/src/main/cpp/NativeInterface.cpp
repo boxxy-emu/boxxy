@@ -292,6 +292,28 @@ Java_com_boxxy_NativeInterface_patchGuest(JNIEnv *env, jclass clazz, jlong va, j
     return r;
 }
 
+/* One of a mod's images (nv2a_add_texture_replacement); before emulation
+ * starts.  [rects] has four numbers for each part of it to use. */
+extern "C" bool nv2a_add_texture_replacement(unsigned int color_format, unsigned int width,
+                                             unsigned int height, uint64_t hash, unsigned int scale,
+                                             const int *rects, int num_rects,
+                                             const uint8_t *pixels, size_t size);
+
+JNIEXPORT jboolean JNICALL
+Java_com_boxxy_NativeInterface_addTexture(JNIEnv *env, jclass clazz, jint format, jint width,
+                                          jint height, jlong hash, jint scale, jintArray rects,
+                                          jbyteArray pixels) {
+    std::vector<jint> r(env->GetArrayLength(rects));
+    std::vector<jbyte> p(env->GetArrayLength(pixels));
+    env->GetIntArrayRegion(rects, 0, (jsize)r.size(), r.data());
+    env->GetByteArrayRegion(pixels, 0, (jsize)p.size(), p.data());
+    if (width <= 0 || height <= 0 || scale <= 0 || r.size() % 4) {
+        return false;
+    }
+    return nv2a_add_texture_replacement(format, width, height, (uint64_t)hash, scale, r.data(),
+                                        (int)(r.size() / 4), (const uint8_t *)p.data(), p.size());
+}
+
 /* The game's mods, for when a save state is loaded (xemu_android_set_mods).
  * One element per patch; [original] and [patched] hold all their bytes, end
  * to end. */

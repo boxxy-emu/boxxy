@@ -1969,6 +1969,8 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         NativeInterface.setSurfaceScale(gameInt("surface_scale", 1))   /* they depend on it */
         NativeInterface.setShaderRecipes(
             gameId, "${installed.longVersionCode}-${installed.lastUpdateTime}")
+        com.boxxy.mods.Mods.sendTextures(
+            this, com.boxxy.mods.Mods.enabledFor(this, gameSettingsKey))
         /* Also starts the play time: until the console runs there is nothing
          * to save, and leaving must not replace the resume point. */
         root.post(prepareRunnable)
@@ -1995,7 +1997,8 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
     /** The game's mods, applied to its memory while it runs: each one
      *  switched on, and a widescreen mod while Widescreen is on for it. */
     private val modRunner by lazy {
-        com.boxxy.mods.ModRunner(com.boxxy.mods.Mods.forGame(this, gameSettingsKey)) { m ->
+        com.boxxy.mods.ModRunner(com.boxxy.mods.Mods.forGame(this, gameSettingsKey)
+            .filter { it.patches.isNotEmpty() }) { m ->
             if (m.wide) modWide else com.boxxy.mods.Mods.isEnabled(this, m)
         }
     }
