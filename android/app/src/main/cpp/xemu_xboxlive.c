@@ -336,6 +336,70 @@ static void read_accounts(void *opaque)
     pthread_mutex_unlock(&g_lock);
 }
 
+/*
+ * A save state holds the whole hard disk, so loading one made before an
+ * account existed took the account away (XBOX-LIVE.md, 2026-12-27).  Accounts
+ * belong to the console, not to a moment in a game: the table is read before
+ * a load and put back after it.  With no account before the load, the state's
+ * own table stays, which is how an account only a state still has comes back.
+ *
+ * The table is held in memory for the length of the load only, and never
+ * logged: it has the passcode and key material in it.  Both run on the main
+ * loop with the VM stopped, inside the load request.
+ */
+#define ACCOUNTS_SIZE     1024        /* the two sectors the table is in */
+
+static uint8_t g_kept[ACCOUNTS_SIZE];
+static bool g_have_kept;
+
+static bool has_account(const uint8_t *table)
+{
+    for (int i = 0; i < MAX_ACCOUNTS; i++) {
+        const uint8_t *rec = table + 12 + i * ACCOUNT_SIZE;
+        if (printable(rec + 0x0C, 16) && printable(rec + 0x24, 20)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void xemu_xboxlive_before_load(void)
+{
+    BlockBackend *blk = blk_by_name("ide0-hd0");
+    g_have_kept = blk && blk_pread(blk, ACCOUNTS_OFFSET, ACCOUNTS_SIZE,
+                                   g_kept, 0) >= 0 && has_account(g_kept);
+}
+
+static void kept_flushed(void *opaque, int ret)
+{
+    LOGI("accounts kept across the load: %s", ret < 0 ? strerror(-ret) : "ok");
+}
+
+void xemu_xboxlive_after_load(void)
+{
+    BlockBackend *blk = blk_by_name("ide0-hd0");
+    uint8_t now[ACCOUNTS_SIZE];
+
+    if (g_have_kept && blk &&
+        blk_pread(blk, ACCOUNTS_OFFSET, ACCOUNTS_SIZE, now, 0) >= 0 &&
+        memcmp(now, g_kept, ACCOUNTS_SIZE) != 0) {
+        int r = blk_pwrite(blk, ACCOUNTS_OFFSET, ACCOUNTS_SIZE, g_kept, 0);
+        if (r < 0) {
+            kept_flushed(NULL, r);
+        } else {
+            /* Out to the image, or killing the app would lose it (seen
+             * 2026-12-27); in the background, so the load is no longer. */
+            blk_aio_flush(blk, kept_flushed, NULL);
+        }
+    }
+    memset(now, 0, sizeof(now));
+    memset(g_kept, 0, sizeof(g_kept));
+    g_have_kept = false;
+    pthread_mutex_lock(&g_lock);
+    schedule_account_read();          /* the lower screen's line */
+    pthread_mutex_unlock(&g_lock);
+}
+
 static QEMUTimer *g_read_timer;
 
 static void schedule_account_read(void)
