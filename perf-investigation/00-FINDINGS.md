@@ -5915,6 +5915,22 @@ SetVertexShaderConstant call; eax/ecx are dead there.  Result: the pulse
 ring is round and centred on the disc and blips land inside it, as a
 temporary mod and then as the built-in mod (29 patches).
 
+**Dots left of the tracker's centre (2026-12-28).**  Measured on a 1920x1080
+screenshot: the pulse ring's centre at x 198.73, the disc's at 200.97, the same
+height.  The game puts the dots' layer at x = 89; the remap above ends in
+`sar $2`, so 66.75 became 66: 0.75 units, 2.25 pixels.  The remap itself can't
+be edited (saves hold its bytes), so a new patch at 0x6e5c8, just after it, adds
+(3x mod 4)/4 to the centre.  HUD elements go through the same `sar $2`, but
+by whole anchors: a part can sit up to 0.75 units left of its true place.
+After it, on a save made with the older mod: pulse rings at 201.0-201.1. The
+player's own dot stays about 1.4 px left of the disc's centre and 1.1-1.5 px
+low; with the mod off it is the same (1.45 and 1.1), so that is the game's.
+
+**Screenshots slow the game (2026-12-28).**  `screencap` in a loop during play:
+18 and 10 slow frames in 8 s, against 0, 1 and 0 without, same scripted walk,
+same build. The vCPU's own work was equal (about 3 s) but it waited 4.5-4.8 s
+for a core instead of 0.2. Never judge speed while capturing.
+
 **Messages with inline icons (2026-12-25, slot 8: "Hold X to swap for
 <weapon>").**  The X overlapped "Hold" and the weapon icon sat far right:
 the text was still drawn in the stretched 4:3 layout, while the icons go
