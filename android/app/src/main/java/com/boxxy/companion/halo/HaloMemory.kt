@@ -61,6 +61,8 @@ data class HaloSnapshot(
     val body: HaloBody? = null,
     /** The player's own state, null when there is no living player. */
     val vitals: HaloVitals? = null,
+    /** The moving parts of the level around the player. */
+    val movers: List<HaloMover> = emptyList(),
 )
 
 /**
@@ -89,6 +91,8 @@ data class HaloVitals(
     val plasmaNext: Boolean,
     /** Null with none in hand: driving, say. */
     val weapon: HaloWeapon?,
+    /** The one in the left hand, with two. */
+    val second: HaloWeapon? = null,
 )
 
 /** [name] by its tag ("banshee"); [health] 1 when undamaged. */

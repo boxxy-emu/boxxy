@@ -194,7 +194,7 @@ class HaloCompanion internal constructor(private val context: Context, private v
                         Log.i(TAG, "section ${snap.map}/${ref.name}: " + (section?.let {
                             "${it.tris} faces, ${it.edges} edges, ${it.clusters} rooms" } ?: "did not parse") +
                             " in ${(System.nanoTime() - t0) / 1_000_000} ms")
-                        model.scene = null; model.ground = null; model.under = null
+                        model.scene = null; model.ground = null; model.under = null; model.movers = emptyList()
                         lastPos = null
                         val t1 = System.nanoTime()
                         floors = section?.let { HaloFloors(it) }
@@ -263,6 +263,13 @@ class HaloCompanion internal constructor(private val context: Context, private v
                         }
                         val moved = pos != null && (lastPos == null || dist(lastPos, pos) > 0.01f)
                         model.body = snap.body; model.pos = pos; model.fwd = snap.fwd; model.flying = snap.flying
+                        // Machinery shows with the room it is in, or once the player is on or beside it.
+                        val movers = snap.movers.filter { m -> pos != null && (r.rooms.getOrElse(m.room) { false } ||
+                            dist(pos, floatArrayOf(m.place[10], m.place[11], m.place[12])) < BESIDE) }
+                        val moversChanged = model.movers.size != movers.size ||
+                            movers.indices.any { model.movers[it].at != movers[it].at || !model.movers[it].place.contentEquals(movers[it].place) }
+                        if (model.movers.size != movers.size) Log.i(TAG, "machinery: ${movers.size} parts of ${snap.movers.size}")
+                        model.movers = movers
                         val markersChanged = model.markers != snap.markers
                         val counts = snap.markers.groupingBy { it.kind }.eachCount()
                         if (counts != lastMarkerCounts) {
@@ -276,7 +283,7 @@ class HaloCompanion internal constructor(private val context: Context, private v
                             model.waypoints = snap.waypoints
                             Log.i(TAG, "waypoints: " + snap.waypoints.joinToString("; ") { w -> w.joinToString { "%.1f".format(it) } })
                         }
-                        if (rebuild || groundChanged || moved || markersChanged || waypointsChanged) { model.changed(); lastPos = pos?.copyOf() }
+                        if (rebuild || groundChanged || moved || moversChanged || markersChanged || waypointsChanged) { model.changed(); lastPos = pos?.copyOf() }
                         post(levelName(snap.map), areaName(snap.map, sec.ref.name),
                              if (pos == null) "No player right now" else "",
                              snap.objective ?: "", waypointDistance(pos, snap.waypoints),
@@ -473,6 +480,8 @@ class HaloCompanion internal constructor(private val context: Context, private v
             GAMES[gameKey]?.let { HaloCompanion(context, it, disc) }
 
         private const val TAG = "halo-map"
+        /** World units from the player to a machine's middle. */
+        private const val BESIDE = 8f
         private const val CEILING = -70; private const val FLOOR = 70   // face normal z x100
         private const val BIG_ROOM = 150f                 // rooms larger than this reveal by sight
         private const val SIGHT = 30f

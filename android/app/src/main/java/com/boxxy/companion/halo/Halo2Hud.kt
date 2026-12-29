@@ -53,7 +53,9 @@ internal fun Halo2Hud(v: HaloVitals?, vehicle: HaloVehicle?, speed: String, alti
     CompositionLocalProvider(LocalDensity provides Density(d.density * SCALE, d.fontScale)) { Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.SpaceBetween) {
         Column {
             if (v != null) {
-                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                // With a weapon in each hand the left one takes the grenades' place, as in the game: none can be thrown.
+                if (v.second != null) Weapon(v.second, hud, left = true)
+                else Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     Grenades(v.plasmas, v.plasmaNext) { c -> drawCircle(c, size.height * 0.21f, Offset(size.width * 0.75f, size.height * 0.5f)) }
                     Grenades(v.frags, !v.plasmaNext) { c -> frag(c) }
                 }
@@ -78,10 +80,10 @@ internal fun Halo2Hud(v: HaloVitals?, vehicle: HaloVehicle?, speed: String, alti
 }
 
 @Composable
-private fun Weapon(w: HaloWeapon, hud: TextStyle) {
+private fun Weapon(w: HaloWeapon, hud: TextStyle, left: Boolean = false) {
     val low = if (w.battery != null) w.battery <= 10 else w.reserve == 0
     Box(contentAlignment = Alignment.CenterEnd) {
-        Panel(WEAPON, low = low) {
+        Panel(WEAPON, low = low, mirrored = left) {
             digits("${(w.battery ?: w.reserve).coerceAtMost(999)}", size.width * SPLIT / 2, LIGHT)
             val x = size.width * SPLIT
             drawLine(EDGE, Offset(x, 0f), Offset(x, size.height), 1.3.dp.toPx())
