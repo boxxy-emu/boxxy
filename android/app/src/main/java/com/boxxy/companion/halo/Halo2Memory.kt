@@ -39,6 +39,14 @@ import kotlin.math.sqrt
  *    in a magazine +10).
  *  - Cutscenes: at 0x2F509D0 the black bars' extent (a float) and three bytes, all
  *    1 in The Heretic and Cairo Station's opening and 0 in play.
+ *  - Objectives: five numbers at 0x2F509BC, 0 not given yet, 1 given, 2 finished.
+ *    The scripts' objectives_show_up_to and objectives_finish_up_to set them (the
+ *    executable, by a pointer at 0x502248).  Their texts, in the same order, are
+ *    the string list at the scenario's +956: for each language, from +16, the first
+ *    string's number and how many.  The globals (tag id at +0x10 of the tag index)
+ *    hold the languages' strings from +392, 28 bytes each: where the
+ *    strings' entries are (id, offset into the text), the text, how many, its size,
+ *    .., and at +24 1 for the language in use.  The text is UTF-8.
  */
 internal class Halo2Live : HaloSource {
     private var level: Halo2Level? = null
@@ -50,6 +58,10 @@ internal class Halo2Live : HaloSource {
     private var players = PLAYERS_HDR
     private var objects = OBJECT_HDR
     private var searchedAt = 0L
+    /** The objective last read, and which and of what level it is. */
+    private var goalText: String? = null
+    private var goalFor = -1
+    private var goalKey = 0L
 
     override fun tick(): HaloSnapshot? {
         val now = System.currentTimeMillis()
@@ -62,7 +74,8 @@ internal class Halo2Live : HaloSource {
         /* In a cutscene the game may load another section and leave the player behind
          * in the old one: no map until it is over. */
         if (GuestRam.read(CINEMATIC, 8)?.get(5)?.toInt() == 1) return HaloSnapshot(lv.map, null, -1, null, null)
-        val none = HaloSnapshot(lv.map, shown, -1, null, null)
+        val goal = objective()
+        val none = HaloSnapshot(lv.map, shown, -1, null, null, objective = goal)
         if (!findArrays(now)) return none
         val (first, at) = playerObject() ?: return none
         /* The player, or the vehicle they are in: a rider's place is relative to it. */
@@ -77,7 +90,7 @@ internal class Halo2Live : HaloSource {
                             speed = if (vehicle) speed(o) else null,
                             flying = vehicle && flies(u32(o, 0)),
                             vehicle = if (vehicle) HaloVehicle(craft, o.getFloat(HEALTH).coerceIn(0f, 1f)) else null,
-                            body = body, vitals = vitals(at))
+                            body = body, vitals = vitals(at), objective = goal)
     }
 
     override fun load(ref: HaloSectionRef): HaloSection? = try {
@@ -110,6 +123,35 @@ internal class Halo2Live : HaloSource {
         if (key != (table shl 32 or count)) { turrets.clear(); vehicleTag = -1; weaponTag = -1; wordsTag = -1 }     // other tags
         key = table shl 32 or count; tagsAt = now
         return true
+    }
+
+    /** The latest objective given and not yet finished, in the game's language, or null. */
+    private fun objective(): String? {
+        val b = GuestRam.read(OBJECTIVES, 20) ?: return null
+        val state = IntArray(5) { b.getInt(4 * it) }
+        if (state.any { it !in 0..2 }) return null
+        val n = state.lastIndexOf(1)
+        if (n < 0) return null
+        if (goalFor != n || goalKey != key) { goalText = objectiveText(n); goalFor = if (goalText == null) -1 else n; goalKey = key }
+        return goalText
+    }
+
+    private fun objectiveText(n: Int): String? {
+        val index = GuestRam.read(TAG_INDEX, 32) ?: return null
+        fun data(id: Long, kind: Int): Long? = GuestRam.read(entry(id), 16)
+            ?.takeIf { it.getInt(0) == kind && u32(it, 4) == id && u32(it, 8) != 0L }?.let { phys(u32(it, 8)) }
+        val scenario = data(u32(index, 12), SCNR) ?: return null
+        val list = GuestRam.read(scenario + 956, 4)?.let { data(u32(it, 0), UNIC) }?.let { GuestRam.read(it, 52) } ?: return null
+        val languages = data(u32(index, 16), MATG)?.let { GuestRam.read(it + 392, LANGUAGES * 28) } ?: return null
+        val k = (0 until LANGUAGES).firstOrNull { languages.get(28 * it + 24).toInt() == 1 } ?: return null
+        if (n >= u16(list, 18 + 4 * k)) return null
+        val string = u16(list, 16 + 4 * k) + n
+        if (string >= u32(languages, 28 * k + 8)) return null
+        val at = GuestRam.read(phys(u32(languages, 28 * k)) + 8 * string, 8)?.let { u32(it, 4) } ?: return null
+        if (at >= u32(languages, 28 * k + 12)) return null
+        val b = GuestRam.read(phys(u32(languages, 28 * k + 4)) + at, TEXT) ?: return null
+        val bytes = ByteArray(TEXT) { b.get(it) }
+        return String(bytes, 0, bytes.indexOf(0).let { if (it < 0) TEXT else it }, Charsets.UTF_8).trim().ifEmpty { null }
     }
 
     /** Whether both arrays are where they should be; looks for them now and then if not. */
@@ -295,6 +337,11 @@ internal class Halo2Live : HaloSource {
         const val PLAYERS_HDR = 0x2D499F0L
         const val OBJECT_HDR = 0x2D83EB4L
         const val CINEMATIC = 0x2F509D0L
+        const val OBJECTIVES = 0x2F509BCL
+        const val SCNR = 0x73636E72; const val UNIC = 0x756E6963; const val MATG = 0x6D617467
+        const val LANGUAGES = 8
+        /** More than the longest objective. */
+        const val TEXT = 200
         const val HEADER = 0x48
         const val TAGS = 0x74616773                      // 'sgat'
         const val VEHICLE = 0x76656869                   // 'ihev'
