@@ -6608,3 +6608,38 @@ vCPU, `do_tb_phys_invalidate` 4.9%, `flush_idcache_range` 3.2%, code lookup
 
 **Halo 2 slot 8: vCPU too**, 22-30 fps for the few seconds the player lives.
 Flat profile; TB lookup ~10% (`qht_lookup_custom` 5.3%), SSE float helpers ~7%.
+
+## DL. KOTOR: DATA BESIDE CODE -- THE OVERLAP TEST BACK ON, vCPU −25% (2026-12-28)
+
+KOTOR keeps data it writes all the time on pages that also hold its code
+(0x4405000, 0x4406000). xemu drops QEMU's test of whether a store really hits a
+block (703566ce33, no reason given), so each store threw away every block on the
+page: ~450 wipes and ~2,800 retranslated blocks in a slow frame.
+
+P tried `debug.xemu.tb_overlap=1` in Halo and saw nothing, rightly: Halo hardly
+does this. In KOTOR it is worth 17% alone. It is now **on by default** (0 turns
+it off), with one addition. With the blocks kept, the page stays trapped, ~6,300
+stores a frame, each taking page locks and walking the block list for nothing.
+`PageDesc.code_mask` has a bit for each 64 bytes that blocks cover, and a store
+that touches none returns at once.
+
+Slot 1, 100-frame benchmarks alternating in one process, ms of vCPU per frame:
+
+| | old | new |
+|---|---|---|
+| overlap test only | 37.2, 38.6 | 31.5, 31.4 |
+| with the code mask | 39.4, 39.2 | 29.5, 29.5 |
+
+Steady state, a launch for each setting, 6 s from 4 s after the load:
+
+| | old | new |
+|---|---|---|
+| slot 1 | 25.2-25.8 fps, 31 slow frames | 29.6-29.9, 0 |
+| slot 2 | 33.9-35.5 | 40.8-43.3 |
+
+No crash or wrong picture in Halo CE (slots 5, 1), Halo 2 (6, 7), MGS2 (2), Jade
+Empire, JSRF, THPS2x, a few seconds each; longer play still to do.
+
+**Trap:** `debug.xemu.tb_overlap` is read at launch and when a BENCHMARK starts,
+not at a state load. An A/B by loading states compared old with old and showed
+"no difference".
