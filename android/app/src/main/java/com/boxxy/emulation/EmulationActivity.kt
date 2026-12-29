@@ -759,7 +759,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
     }
     /** The running game's lower-screen companion (Halo's map), if it has one. */
     private val companion: com.boxxy.companion.GameCompanion? by lazy {
-        com.boxxy.companion.GameCompanion.forGame(this, gameSettingsKey)
+        com.boxxy.companion.GameCompanion.forGame(this, gameSettingsKey, intent.getStringExtra("iso") ?: "")
     }
 
     private fun gameInt(key: String, default: Int) =

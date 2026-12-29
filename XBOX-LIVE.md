@@ -239,6 +239,15 @@ guest reports none of it:
   The write is flushed in the background: without that, killing the app after a
   load lost it again. Checked on the Thor over loads and a killed app; signing
   in to Insignia afterwards is not tested.
+- **The account table alone is not enough (2026-12-28).** After such a load the
+  lower screen still named the account, but Halo 2's sign-in list left it out.
+  Sectors 8, 9 and 0xB, just before the table, matter too: 0xB is empty on every
+  state's disk except Halo 2's two that had been online, where the list works.
+  They look like the console's own registration, but what each holds is not
+  established. Now sectors 8 to 0xD are kept together when all are there; a state
+  with a complete set replaces a disk that has only the table. Checked: Halo 2's
+  resume point, then a Halo state without them, then a fresh start of Halo 2: the
+  account is listed. Signing in to Insignia from Halo 2 worked with this build.
 - **Accounts** come from the console's hard disk: a table at byte 0x1800
   (sector 0xC), a 12-byte header (apparently checksum, version, count),
   then 0x6C-byte XONLINE_USER records with the gamertag at +0x0C, domain

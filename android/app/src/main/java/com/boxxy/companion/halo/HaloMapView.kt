@@ -94,7 +94,7 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
     private inner class MapRenderer : Renderer {
         private var prog = 0; private var uMvp = 0; private var uColor = 0; private var uCut = 0; private var uEdge = 0
         private var uFollow = 0; private var uGrid = 0; private var uBlend = 0; private var uLevel = 0
-        private var uAbove = 0; private var uLow = 0
+        private var uAbove = 0; private var uLow = 0; private var uRim = 0
         /* The ground the cut follows: the one shown and the one before it, blended when it changes. */
         private val groundTex = IntArray(2); private var shownGround: HaloGround? = null
         private var groundAt = 0L; private var hasOldGround = false
@@ -123,7 +123,7 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
                 // (the ground grid, [HaloGround]: height and rise; uFollow 0: above the height uCut), so walls
                 // never stand between the camera and the floor; where a wall is sliced, a bright
                 // line (uEdge), which reads as a floor plan; levels well below, dimmer.
-                "#version 300 es\nprecision highp float; uniform vec4 uColor; uniform float uCut, uEdge, uFollow, uBlend, uLevel, uAbove; uniform vec2 uLow;\n" +
+                "#version 300 es\nprecision highp float; uniform vec4 uColor; uniform float uCut, uEdge, uFollow, uBlend, uLevel, uAbove; uniform vec2 uLow; uniform vec3 uRim;\n" +
                 "uniform highp sampler2D uGround, uOldGround; uniform vec3 uGrid;\n" +
                 "in float vZ; in float vA; in vec2 vXY; out vec4 o;\n" +
                 "vec2 ground(highp sampler2D s) {\n" +       // by hand: float textures don't filter
@@ -148,10 +148,10 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
                 "  low = min(low, uLevel);\n" +              // under a higher storey is not "far below"
                 "  float a = uColor.a * mix(0.3, 1.0, smoothstep(low - uLow.y, low - uLow.x, vZ));\n" +
                 "  vec3 c = uColor.rgb;\n" +
-                "  if (uEdge > 0.0 && cut - vZ < fwidth(vZ) * 1.6) { c = vec3(0.31, 0.85, 1.0); a = uEdge; }\n" +
+                "  if (uEdge > 0.0 && cut - vZ < fwidth(vZ) * 1.6) { c = uRim; a = uEdge; }\n" +
                 "  o = vec4(c, a * vA);\n" +
                 "}")
-            uMvp = glGetUniformLocation(prog, "uMvp"); uColor = glGetUniformLocation(prog, "uColor")
+            uMvp = glGetUniformLocation(prog, "uMvp"); uRim = glGetUniformLocation(prog, "uRim"); uColor = glGetUniformLocation(prog, "uColor")
             uCut = glGetUniformLocation(prog, "uCut"); uEdge = glGetUniformLocation(prog, "uEdge")
             uFollow = glGetUniformLocation(prog, "uFollow"); uBlend = glGetUniformLocation(prog, "uBlend")
             uGrid = glGetUniformLocation(prog, "uGrid"); uLevel = glGetUniformLocation(prog, "uLevel")
@@ -193,7 +193,8 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
         }
 
         override fun onDrawFrame(gl: GL10?) {
-            glClearColor(0.016f, 0.027f, 0.051f, 1f)
+            val ink = model.colours
+            glClearColor(ink.back[0], ink.back[1], ink.back[2], 1f)
             glClear(GL_COLOR_BUFFER_BIT or GL_DEPTH_BUFFER_BIT)
             val scene = model.scene ?: return
             if (uploaded !== scene.section) {
@@ -249,6 +250,7 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
             glUniform1f(uCut, if (ground != null) -1e9f else if (hasTarget) target[2] + CUT_ABOVE else 1e9f)
             glUniform1f(uEdge, 0f)
             glUniform1f(uAbove, 0f)
+            glUniform3f(uRim, ink.line[0], ink.line[1], ink.line[2])
             if (model.flying) glUniform2f(uLow, FLIGHT_FULL, FLIGHT_FADE) else glUniform2f(uLow, LOW_FULL, LOW_FADE)
             glBindBuffer(GL_ARRAY_BUFFER, vbo)
             glEnableVertexAttribArray(0)
@@ -264,17 +266,17 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
             glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
             glPolygonOffset(1f, 1f)
             glUniform1f(uEdge, 0.9f)
-            glUniform4f(uColor, 0.11f, 0.44f, 0.60f, 0.16f); drawElems(1, GL_TRIANGLES)
+            glUniform4f(uColor, ink.fill[0], ink.fill[1], ink.fill[2], 0.16f); drawElems(1, GL_TRIANGLES)
             glUniform1f(uEdge, 0f)
-            glUniform4f(uColor, 0.11f, 0.44f, 0.60f, 0.28f); drawElems(2, GL_TRIANGLES)
+            glUniform4f(uColor, ink.fill[0], ink.fill[1], ink.fill[2], 0.28f); drawElems(2, GL_TRIANGLES)
             glDisable(GL_POLYGON_OFFSET_FILL)
-            // 3. The edges: Halo's hologram cyan.
-            glUniform4f(uColor, 0.31f, 0.85f, 1f, 0.85f); drawElems(3, GL_LINES)
+            // 3. The edges.
+            glUniform4f(uColor, ink.line[0], ink.line[1], ink.line[2], 0.85f); drawElems(3, GL_LINES)
             // In flight, also a ghost of what is overhead: a bridge to fly under.
             if (model.flying) {
                 glDisable(GL_DEPTH_TEST)
                 glUniform1f(uAbove, OVERHEAD)
-                glUniform4f(uColor, 0.31f, 0.85f, 1f, 0.35f); drawElems(3, GL_LINES)
+                glUniform4f(uColor, ink.line[0], ink.line[1], ink.line[2], 0.35f); drawElems(3, GL_LINES)
                 glUniform1f(uAbove, 0f)
                 glEnable(GL_DEPTH_TEST)
             }
@@ -501,8 +503,11 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
         ByteBuffer.allocateDirect(max(4, a.size * 4)).order(ByteOrder.nativeOrder()).asIntBuffer().put(a).also { it.position(0) }
 }
 
+/** The map's own colours, red, green, blue: its edges, its surfaces and what is behind them. */
+class HaloMapColours(val line: FloatArray, val fill: FloatArray, val back: FloatArray)
+
 /** What the map shows and how it is looked at; shared by the companion's thread and the view. */
-class HaloMapModel {
+class HaloMapModel(val colours: HaloMapColours) {
     @Volatile var scene: HaloMapScene? = null
     @Volatile var pos: FloatArray? = null
     @Volatile var fwd: FloatArray? = null

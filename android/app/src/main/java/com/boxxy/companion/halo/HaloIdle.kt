@@ -70,11 +70,30 @@ internal class ProfileStore(private val file: File) {
 
 /**
  * What the map's place shows outside a level (starting up, the main menu,
- * loading): the ring turning slowly among stars and, once a
- * profile is known, its way through the campaign.
+ * loading, a cutscene): the game's own [scene], and, once a profile is known,
+ * its way through the campaign, in the right-hand [listWidth] of the screen.
  */
 @Composable
-internal fun HaloIdle(profile: HaloProfile?, levels: List<String>, hud: TextStyle, cyan: Color) {
+internal fun HaloIdle(profile: HaloProfile?, levels: List<String>, hud: TextStyle, cyan: Color, background: Color,
+                      listWidth: Float, scene: @Composable (centred: Boolean) -> Unit) {
+    Box(Modifier.fillMaxSize().background(background)) {
+        scene(profile == null)
+        if (profile != null) {
+            Column(Modifier.align(Alignment.CenterEnd).fillMaxWidth(listWidth).padding(end = 14.dp)) {
+                Text(profile.name, style = hud.copy(fontSize = 17.sp, color = cyan), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val done = profile.done.count { it }
+                Text("$done of ${levels.size} levels completed",
+                     style = hud.copy(fontSize = 12.sp, letterSpacing = 0.5.sp, color = cyan.copy(alpha = 0.7f)))
+                Spacer(Modifier.height(9.dp))
+                levels.forEachIndexed { i, name -> Level(name, profile.done.getOrElse(i) { false }, i == profile.last, hud, cyan) }
+            }
+        }
+    }
+}
+
+/** Halo's ring turning among stars: in the middle, or to the left, beside the campaign. */
+@Composable
+internal fun HaloRing(centred: Boolean) {
     var ms by remember { mutableLongStateOf(0L) }
     LaunchedEffect(Unit) {
         val start = withFrameMillis { it }
@@ -85,29 +104,17 @@ internal fun HaloIdle(profile: HaloProfile?, levels: List<String>, hud: TextStyl
         val r = Random(12)
         List(90) { floatArrayOf(r.nextFloat(), r.nextFloat(), 0.12f + 0.45f * r.nextFloat() * r.nextFloat(), 0.6f + r.nextFloat()) }
     }
-    Box(Modifier.fillMaxSize().background(Color(0xFF04070D))) {
-        Canvas(Modifier.fillMaxSize()) {
-            for (s in stars) drawCircle(Color.White.copy(alpha = s[2]), s[3] * density * 0.6f, Offset(s[0] * size.width, s[1] * size.height))
-            val centre = if (profile == null) Offset(size.width / 2, size.height / 2) else Offset(size.width * 0.255f, size.height / 2)
-            if (ring != null) {
-                val s = ms / 1000f
-                ring.setFloatUniform("centre", centre.x, centre.y)
-                ring.setFloatUniform("radius", min(size.height * 0.38f, size.width * (if (profile == null) 0.36f else 0.21f)))
-                ring.setFloatUniform("turn", 0.7f + s * TURN)
-                ring.setFloatUniform("roll", s * ROLL)
-                ring.setFloatUniform("time", s)
-                drawRect(ShaderBrush(ring))
-            }
-        }
-        if (profile != null) {
-            Column(Modifier.align(Alignment.CenterEnd).fillMaxWidth(0.47f).padding(end = 14.dp)) {
-                Text(profile.name, style = hud.copy(fontSize = 17.sp, color = cyan), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                val done = profile.done.count { it }
-                Text("$done of ${levels.size} levels completed",
-                     style = hud.copy(fontSize = 12.sp, letterSpacing = 0.5.sp, color = cyan.copy(alpha = 0.7f)))
-                Spacer(Modifier.height(9.dp))
-                levels.forEachIndexed { i, name -> Level(name, profile.done.getOrElse(i) { false }, i == profile.last, hud, cyan) }
-            }
+    Canvas(Modifier.fillMaxSize()) {
+        for (s in stars) drawCircle(Color.White.copy(alpha = s[2]), s[3] * density * 0.6f, Offset(s[0] * size.width, s[1] * size.height))
+        val centre = if (centred) Offset(size.width / 2, size.height / 2) else Offset(size.width * 0.255f, size.height / 2)
+        if (ring != null) {
+            val s = ms / 1000f
+            ring.setFloatUniform("centre", centre.x, centre.y)
+            ring.setFloatUniform("radius", min(size.height * 0.38f, size.width * (if (centred) 0.36f else 0.21f)))
+            ring.setFloatUniform("turn", 0.7f + s * TURN)
+            ring.setFloatUniform("roll", s * ROLL)
+            ring.setFloatUniform("time", s)
+            drawRect(ShaderBrush(ring))
         }
     }
 }

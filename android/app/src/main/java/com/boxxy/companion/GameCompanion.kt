@@ -47,11 +47,9 @@ interface GameCompanion {
     fun Content(corner: Dp, bottom: Dp)
 
     companion object {
-        /** The companion for a game, by its per-game settings key ("t" + title ID). */
-        fun forGame(context: Context, gameKey: String): GameCompanion? = when (gameKey) {
-            HaloCompanion.GAME_KEY -> HaloCompanion(context.applicationContext)
-            else -> null
-        }
+        /** The companion for a game, by its per-game settings key ("t" + title ID); [disc] is its disc image's URI. */
+        fun forGame(context: Context, gameKey: String, disc: String): GameCompanion? =
+            HaloCompanion.forGame(context.applicationContext, gameKey, disc)
     }
 }
 

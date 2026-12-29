@@ -29,6 +29,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextGeometricTransform
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -43,8 +44,31 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
+/** How a game's lower screen looks: after its own HUD. */
+internal class HaloStyle(
+    val look: PanelLook,
+    val map: HaloMapColours,
+    /** Behind everything outside a level; whether it has the screen to itself, and the game's disc. */
+    val scene: @Composable (Boolean, String) -> Unit,
+    val hud: @Composable (HaloVitals?, HaloVehicle?, String, String, TextStyle) -> Unit,
+    /** The campaign list's share of the screen's width, beside the [scene]. */
+    val listWidth: Float = 0.47f,
+)
+
+/** One of the Halo games: what the companion needs to know of it. */
+internal class HaloGame(
+    /** As in "all of Halo". */
+    val name: String,
+    /** Its files' name under the app's "companion" folder. */
+    val folder: String,
+    /** The campaign's levels in order, by map name. */
+    val levels: Map<String, String>,
+    val style: HaloStyle,
+    val source: () -> HaloSource,
+)
+
 /**
- * Halo's companion: a map of the loaded section, revealed room by room as the
+ * Halo's companion, and Halo 2's: a map of the loaded section, revealed room by room as the
  * player goes, in the hologram look of Halo's own HUD.
  *
  * A thread reads the game ~10 times a second ([HaloLive]): level, section,
@@ -54,12 +78,16 @@ import kotlin.math.sqrt
  * What has been revealed is kept per section, and between sessions ([RevealStore]).
  * Holding a finger on the map offers to clear it.
  */
-class HaloCompanion(private val context: Context) : GameCompanion {
+class HaloCompanion internal constructor(private val context: Context, private val game: HaloGame,
+                                       private val disc: String) : GameCompanion {
     override val tabTitle = "Map"
     override val tabIcon = R.drawable.ic_panel_map
-    override val look get() = LOOK
+    override val look get() = game.style.look
+    private val ink = look.ink
+    private val text = look.text
+    private val background = look.background
 
-    private val model = HaloMapModel().also { it.onLongPress = { main.post { askClear.value = true } } }
+    private val model = HaloMapModel(game.style.map).also { it.onLongPress = { main.post { askClear.value = true } } }
     private val main = Handler(Looper.getMainLooper())
     private val level = mutableStateOf("")
     private val area = mutableStateOf("")
@@ -74,10 +102,10 @@ class HaloCompanion(private val context: Context) : GameCompanion {
     private val status = mutableStateOf("")
     /** Outside a level: [HaloIdle] instead of the map. */
     private val idle = mutableStateOf(true)
-    private val profileStore = ProfileStore(java.io.File(context.filesDir, "companion/halo_profile"))
+    private val profileStore = ProfileStore(java.io.File(context.filesDir, "companion/${game.folder}_profile"))
     private val profile = mutableStateOf<HaloProfile?>(null)
     private val askClear = mutableStateOf(false)
-    private val store = RevealStore(java.io.File(context.filesDir, "companion/halo"))
+    private val store = RevealStore(java.io.File(context.filesDir, "companion/${game.folder}"))
     /** A clear asked for from the UI, done on the map thread: [CLEAR_AREA] or [CLEAR_ALL]. */
     @Volatile private var clearRequest = 0
 
@@ -95,7 +123,10 @@ class HaloCompanion(private val context: Context) : GameCompanion {
 
     private fun reveal(key: String, sec: HaloSection): Reveal = reveals.getOrPut(key) {
         val clusters = sec.clusters; val verts = sec.verts.size / 3
-        store.load(key, clusters, verts)?.let { Reveal(it.rooms, it.seen) } ?: Reveal(clusters, verts)
+        val saved = store.load(key, clusters, verts) ?: return@getOrPut Reveal(clusters, verts)
+        Reveal(saved.rooms, saved.seen).also { r ->
+            for (c in 0 until clusters) if (r.rooms[c]) for (b in sec.below(c)) if (!r.rooms[b]) enter(sec, r, b)
+        }
     }
 
     private fun saveDirty(force: Boolean) {
@@ -120,7 +151,7 @@ class HaloCompanion(private val context: Context) : GameCompanion {
     }
 
     private fun loop() {
-        val live = HaloLive()
+        val live = game.source()
         var section: HaloSection? = null
         var floors: HaloFloors? = null
         var lastPos: FloatArray? = null
@@ -159,7 +190,7 @@ class HaloCompanion(private val context: Context) : GameCompanion {
                     val ref = snap.section
                     if (ref != null && (section == null || section.ref != ref)) {
                         val t0 = System.nanoTime()
-                        section = HaloSection.load(live, ref)
+                        section = live.load(ref)
                         Log.i(TAG, "section ${snap.map}/${ref.name}: " + (section?.let {
                             "${it.tris} faces, ${it.edges} edges, ${it.clusters} rooms" } ?: "did not parse") +
                             " in ${(System.nanoTime() - t0) / 1_000_000} ms")
@@ -198,8 +229,7 @@ class HaloCompanion(private val context: Context) : GameCompanion {
                         if (pos != null) {
                             val c = snap.cluster
                             if (c in 0 until sec.clusters && !r.rooms[c] && !sec.boundary[c]) {
-                                r.rooms[c] = true
-                                if (sec.roomDiagonal(c) < BIG_ROOM) revealRoomGround(sec, r, c)
+                                enter(sec, r, c)
                                 rebuild = true; r.dirty = true
                             }
                             // Out in a huge outdoor area: the ground around the player, as they move.
@@ -215,6 +245,8 @@ class HaloCompanion(private val context: Context) : GameCompanion {
                                   pos?.joinToString { "%.1f".format(it) } + ": " +
                                   "${model.scene!!.lines.size / 2} edges, ${model.scene!!.depth.size / 3} faces")
                         }
+                        // The player nowhere in this section, and none of it explored: a cutscene, or loading.
+                        val nowhere = r.rooms.none { it } && snap.cluster !in 0 until sec.clusters
                         if (trailKey != key) { trail.clear(); trailKey = key; model.trail = null }
                         if (pos != null) {
                             val last = trail.lastOrNull()
@@ -250,7 +282,7 @@ class HaloCompanion(private val context: Context) : GameCompanion {
                              snap.objective ?: "", waypointDistance(pos, snap.waypoints),
                              snap.speed?.let { "${(it * METRES).roundToInt()} m/s" } ?: "",
                              model.under?.takeIf { pos != null && snap.flying }
-                                 ?.let { "${max(0f, (pos!![2] - it) * METRES).roundToInt()} m" } ?: "", craft = snap.vehicle)
+                                 ?.let { "${max(0f, (pos!![2] - it) * METRES).roundToInt()} m" } ?: "", away = nowhere, craft = snap.vehicle)
                     }
                 }
                 saveDirty(force = false)
@@ -273,6 +305,14 @@ class HaloCompanion(private val context: Context) : GameCompanion {
             idle.value == away && vehicle.value == craft) return
         main.post { level.value = l; area.value = a; status.value = s; objective.value = o; distance.value = d
                     speed.value = v; altitude.value = h; idle.value = away; vehicle.value = craft }
+    }
+
+    /** Room [c] is explored, and so is what lies open beneath it, seen from a tram or a bridge. */
+    private fun enter(sec: HaloSection, r: Reveal, c: Int) {
+        if (r.rooms[c] || sec.boundary[c]) return
+        r.rooms[c] = true
+        if (sec.roomDiagonal(c) < BIG_ROOM) revealRoomGround(sec, r, c)
+        for (b in sec.below(c)) enter(sec, r, b)
     }
 
     private fun revealRoomGround(sec: HaloSection, r: Reveal, c: Int) {
@@ -343,25 +383,27 @@ class HaloCompanion(private val context: Context) : GameCompanion {
         return HaloMapScene(sec, lines.toArray(), walls.toArray(), floors.toArray(), depth.toArray())
     }
 
+    private fun levelName(map: String?): String = map?.let { game.levels[it] ?: it } ?: ""
+
     /** The map fills the screen; Halo's HUD lettering lies over it. */
     @Composable
     override fun Content(corner: Dp, bottom: Dp) {
-        val cyan = BLUE
-        Box(Modifier.fillMaxSize().background(BACKGROUND)) {
+        val cyan = look.accent
+        Box(Modifier.fillMaxSize().background(background)) {
             AndroidView(factory = { HaloMapView(it, model) }, modifier = Modifier.fillMaxSize())
             if (level.value.isNotEmpty()) {
                 // The lettering stays readable over a busy map: one smooth shade behind it.
                 Box(Modifier.fillMaxWidth().height(130.dp).background(Brush.verticalGradient(
-                    0f to BACKGROUND.copy(alpha = 0.9f), 0.45f to BACKGROUND.copy(alpha = 0.6f), 1f to Color.Transparent)))
+                    0f to background.copy(alpha = 0.9f), 0.45f to background.copy(alpha = 0.6f), 1f to Color.Transparent)))
                 Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp)) {
                     /* The level only: the section's name ("1", "Interior A") is
                      * Bungie's internal one and meant nothing to a player.  It is
                      * still tracked, for "clear this area". */
-                    Text(level.value.uppercase(), style = HUD.copy(fontSize = 17.sp, color = cyan),
+                    Text(level.value.uppercase(), style = text.copy(fontSize = 17.sp, color = cyan),
                          maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(end = corner))
                     // The waypoint is where the objective is: its distance goes on that line.
                     Row(Modifier.fillMaxWidth().padding(top = 6.dp)) {
-                        Text(objective.value, style = HUD.copy(fontSize = 14.sp, letterSpacing = 0.5.sp, color = INK),
+                        Text(objective.value, style = text.copy(fontSize = 14.sp, letterSpacing = 0.5.sp, color = ink),
                              modifier = Modifier.weight(1f).alignByBaseline())
                         Distance(Modifier.padding(start = 12.dp).alignByBaseline())
                     }
@@ -369,15 +411,15 @@ class HaloCompanion(private val context: Context) : GameCompanion {
             }
             val v = vitals.value?.takeIf { level.value.isNotEmpty() }
             if (v != null) Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(125.dp + bottom).background(
-                Brush.verticalGradient(0f to Color.Transparent, 0.55f to BACKGROUND.copy(alpha = 0.6f), 1f to BACKGROUND.copy(alpha = 0.9f))))
+                Brush.verticalGradient(0f to Color.Transparent, 0.55f to background.copy(alpha = 0.6f), 1f to background.copy(alpha = 0.9f))))
             Column(Modifier.align(Alignment.BottomStart).padding(start = 20.dp, end = 20.dp, bottom = 16.dp + bottom)) {
-                HaloHud(v, vehicle.value, speed.value, altitude.value, HUD)
+                game.style.hud(v, vehicle.value, speed.value, altitude.value, text)
             }
             if (status.value.isNotEmpty()) {
-                Text(status.value, style = HUD.copy(fontSize = 13.sp, color = cyan.copy(alpha = 0.8f)),
+                Text(status.value, style = text.copy(fontSize = 13.sp, color = cyan.copy(alpha = 0.8f)),
                      modifier = Modifier.align(Alignment.Center))
             }
-            if (idle.value) HaloIdle(profile.value, LEVELS.values.toList(), HUD, cyan)
+            if (idle.value) HaloIdle(profile.value, game.levels.values.toList(), text, cyan, background, game.style.listWidth) { game.style.scene(it, disc) }
             if (askClear.value) ClearPrompt(cyan)
         }
     }
@@ -385,7 +427,7 @@ class HaloCompanion(private val context: Context) : GameCompanion {
     @Composable
     private fun Distance(modifier: Modifier) {
         if (distance.value.isNotEmpty())
-            Text("\u25C6 " + distance.value, style = HUD.copy(fontSize = 15.sp, color = Color(0xFFFF9466)), modifier = modifier)
+            Text("\u25C6 " + distance.value, style = text.copy(fontSize = 15.sp, color = Color(0xFFFF9466)), modifier = modifier)
     }
 
     /** Held finger on the map: clear what has been explored, here or everywhere. */
@@ -396,7 +438,7 @@ class HaloCompanion(private val context: Context) : GameCompanion {
                 .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = dismiss),
             contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("CLEAR EXPLORED MAP", style = HUD.copy(fontSize = 15.sp, color = cyan))
+                Text("CLEAR EXPLORED MAP", style = text.copy(fontSize = 15.sp, color = cyan))
                 Spacer(Modifier.height(14.dp))
                 @Composable fun choice(label: String, act: () -> Unit) {
                     val shape = RoundedCornerShape(4.dp)
@@ -406,11 +448,11 @@ class HaloCompanion(private val context: Context) : GameCompanion {
                             .clickable { act(); dismiss() }
                             .padding(vertical = 10.dp),
                         contentAlignment = Alignment.Center) {
-                        Text(label, style = HUD.copy(fontSize = 13.sp, color = cyan))
+                        Text(label, style = text.copy(fontSize = 13.sp, color = cyan))
                     }
                 }
                 if (area.value.isNotEmpty()) choice("THIS AREA") { clearRequest = CLEAR_AREA }
-                choice("ALL OF HALO") { clearRequest = CLEAR_ALL }
+                choice("ALL OF ${game.name.uppercase()}") { clearRequest = CLEAR_ALL }
                 choice("CANCEL") {}
             }
         }
@@ -426,7 +468,10 @@ class HaloCompanion(private val context: Context) : GameCompanion {
     }
 
     companion object {
-        const val GAME_KEY = "t4d530004"                  // Halo: Combat Evolved
+        /** The companion for a game, by its key; null if it is neither Halo. */
+        fun forGame(context: Context, gameKey: String, disc: String): GameCompanion? =
+            GAMES[gameKey]?.let { HaloCompanion(context, it, disc) }
+
         private const val TAG = "halo-map"
         private const val CEILING = -70; private const val FLOOR = 70   // face normal z x100
         private const val BIG_ROOM = 150f                 // rooms larger than this reveal by sight
@@ -443,7 +488,16 @@ class HaloCompanion(private val context: Context) : GameCompanion {
         private val INK = Color(0xFFDCEFF7)
         /** HaloMapView clears to the same. */
         private val BACKGROUND = Color(0xFF04070D)
-        private val LOOK = PanelLook(BACKGROUND, BLUE, INK, HUD, caps = true)
+        private val HALO = HaloStyle(PanelLook(BACKGROUND, BLUE, INK, HUD, caps = true),
+            HaloMapColours(floatArrayOf(0.31f, 0.85f, 1f), floatArrayOf(0.11f, 0.44f, 0.60f), floatArrayOf(0.016f, 0.027f, 0.051f)),
+            { centred, _ -> HaloRing(centred) },
+            { v, craft, speed, height, text -> HaloHud(v, craft, speed, height, text) })
+        /** Halo 2's: a stronger blue than Halo's cyan, on navy, and its wide lettering. */
+        private val HALO2 = HaloStyle(PanelLook(Color(0xFF030A18), Color(0xFF5AA9FF), Color(0xFFCFE6FF),
+            HUD.copy(letterSpacing = 1.2.sp, textGeometricTransform = TextGeometricTransform(scaleX = 1.12f)), caps = true),
+            HaloMapColours(floatArrayOf(0.30f, 0.64f, 1f), floatArrayOf(0.07f, 0.32f, 0.72f), floatArrayOf(0.012f, 0.039f, 0.094f)),
+            { centred, disc -> Halo2Scene(centred, disc) },
+            { v, craft, speed, height, text -> Halo2Hud(v, craft, speed, height, text) }, listWidth = 0.41f)
 
         private fun dist(a: FloatArray, b: FloatArray): Float {
             val dx = a[0] - b[0]; val dy = a[1] - b[1]; val dz = a[2] - b[2]
@@ -462,6 +516,11 @@ class HaloCompanion(private val context: Context) : GameCompanion {
             "b30" to "The Silent Cartographer", "b40" to "Assault on the Control Room",
             "c10" to "343 Guilty Spark", "c20" to "The Library", "c40" to "Two Betrayals",
             "d20" to "Keyes", "d40" to "The Maw",
+        )
+
+        private val GAMES = mapOf(
+            "t4d530004" to HaloGame("Halo", "halo", LEVELS, HALO) { HaloLive() },
+            "t4d530064" to HaloGame("Halo 2", "halo2", Halo2Level.NAMES, HALO2) { Halo2Live() },
         )
 
         /** Trail: a point every this much movement (world units, ~3 m each), */
@@ -484,8 +543,6 @@ class HaloCompanion(private val context: Context) : GameCompanion {
             }
             return out
         }
-
-        fun levelName(map: String?): String = map?.let { LEVELS[it] ?: it } ?: ""
 
         /** "c10_interiora" -> "Interior A"; other names lose the level prefix. */
         fun areaName(map: String?, section: String): String {

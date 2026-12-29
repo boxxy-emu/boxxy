@@ -117,6 +117,22 @@ object XisoReader {
         return readXbe(ch, base + xbe.first * SECTOR, xbe.second, withImage)
     }
 
+    /** Where [path] ("maps/x.map") is in the disc image [ch]: offset and size; null if it is not there. */
+    fun locate(ch: FileChannel, path: String): Pair<Long, Long>? {
+        val size = ch.size()
+        val base = BASE_OFFSETS.firstOrNull { b ->
+            b + 33 * SECTOR <= size && readAt(ch, b + 32 * SECTOR, MEDIA_MAGIC.size)
+                ?.array()?.contentEquals(MEDIA_MAGIC) == true
+        } ?: return null
+        val root = readAt(ch, base + 32 * SECTOR + MEDIA_MAGIC.size, 8) ?: return null
+        var at = root.getInt(0).toUInt().toLong() to root.getInt(4)
+        for (part in path.split('/')) {
+            if (at.second !in 1..(1 shl 20)) return null
+            at = findEntry(ch, base, at.first, at.second, part) ?: return null
+        }
+        return base + at.first * SECTOR to at.second.toUInt().toLong()
+    }
+
     /** Walks the directory tree, returning (startSector, size) for [want]. */
     private fun findEntry(
         ch: FileChannel,
