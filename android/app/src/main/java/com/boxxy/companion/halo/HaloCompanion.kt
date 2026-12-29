@@ -48,6 +48,8 @@ import kotlin.math.sqrt
 internal class HaloStyle(
     val look: PanelLook,
     val map: HaloMapColours,
+    /** Behind everything outside a level; whether it has the screen to itself, and the game's disc. */
+    val scene: @Composable (Boolean, String) -> Unit,
     val hud: @Composable (HaloVitals?, HaloVehicle?, String, String, TextStyle) -> Unit,
 )
 
@@ -74,7 +76,8 @@ internal class HaloGame(
  * What has been revealed is kept per section, and between sessions ([RevealStore]).
  * Holding a finger on the map offers to clear it.
  */
-class HaloCompanion internal constructor(private val context: Context, private val game: HaloGame) : GameCompanion {
+class HaloCompanion internal constructor(private val context: Context, private val game: HaloGame,
+                                       private val disc: String) : GameCompanion {
     override val tabTitle = "Map"
     override val tabIcon = R.drawable.ic_panel_map
     override val look get() = game.style.look
@@ -414,7 +417,7 @@ class HaloCompanion internal constructor(private val context: Context, private v
                 Text(status.value, style = text.copy(fontSize = 13.sp, color = cyan.copy(alpha = 0.8f)),
                      modifier = Modifier.align(Alignment.Center))
             }
-            if (idle.value) HaloIdle(profile.value, game.levels.values.toList(), text, cyan, background)
+            if (idle.value) HaloIdle(profile.value, game.levels.values.toList(), text, cyan, background) { game.style.scene(it, disc) }
             if (askClear.value) ClearPrompt(cyan)
         }
     }
@@ -464,7 +467,8 @@ class HaloCompanion internal constructor(private val context: Context, private v
 
     companion object {
         /** The companion for a game, by its key; null if it is neither Halo. */
-        fun forGame(context: Context, gameKey: String): GameCompanion? = GAMES[gameKey]?.let { HaloCompanion(context, it) }
+        fun forGame(context: Context, gameKey: String, disc: String): GameCompanion? =
+            GAMES[gameKey]?.let { HaloCompanion(context, it, disc) }
 
         private const val TAG = "halo-map"
         private const val CEILING = -70; private const val FLOOR = 70   // face normal z x100
@@ -484,11 +488,13 @@ class HaloCompanion internal constructor(private val context: Context, private v
         private val BACKGROUND = Color(0xFF04070D)
         private val HALO = HaloStyle(PanelLook(BACKGROUND, BLUE, INK, HUD, caps = true),
             HaloMapColours(floatArrayOf(0.31f, 0.85f, 1f), floatArrayOf(0.11f, 0.44f, 0.60f), floatArrayOf(0.016f, 0.027f, 0.051f)),
+            { centred, _ -> HaloRing(centred) },
             { v, craft, speed, height, text -> HaloHud(v, craft, speed, height, text) })
         /** Halo 2's: a stronger blue than Halo's cyan, on navy, and its wide lettering. */
         private val HALO2 = HaloStyle(PanelLook(Color(0xFF030A18), Color(0xFF5AA9FF), Color(0xFFCFE6FF),
             HUD.copy(letterSpacing = 1.2.sp, textGeometricTransform = TextGeometricTransform(scaleX = 1.12f)), caps = true),
             HaloMapColours(floatArrayOf(0.30f, 0.64f, 1f), floatArrayOf(0.07f, 0.32f, 0.72f), floatArrayOf(0.012f, 0.039f, 0.094f)),
+            { _, disc -> Halo2Scene(disc) },
             { v, craft, speed, height, text -> Halo2Hud(v, craft, speed, height, text) })
 
         private fun dist(a: FloatArray, b: FloatArray): Float {
