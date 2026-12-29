@@ -19,6 +19,7 @@
  */
 #include "qemu/osdep.h"
 #include "qemu/main-loop.h"
+#include "qemu/cutils.h"
 #include "block/aio.h"
 #include "qemu/timer.h"
 #include "system/block-backend.h"
@@ -345,23 +346,32 @@ static void read_accounts(void *opaque)
 /*
  * A save state holds the whole hard disk, so loading one made before an
  * account existed took the account away (XBOX-LIVE.md, 2026-12-27).  Accounts
- * belong to the console, not to a moment in a game: the table is read before
- * a load and put back after it.  With no account before the load, the state's
- * own table stays, which is how an account only a state still has comes back.
+ * belong to the console, not to a moment in a game: they are read before a load
+ * and put back after it.
  *
- * The table is held in memory for the length of the load only, and never
- * logged: it has the passcode and key material in it.  Both run on the main
- * loop with the VM stopped, inside the load request.
+ * The table is not enough: with it alone Halo 2 doesn't list the account.  The
+ * console's own registration goes with it, in the sectors just before: 8, 9 and
+ * 0xB differ or are empty on every disk no game went online with (2026-12-28,
+ * comparing the disks of 24 save states).  A set with both is complete.  A
+ * complete one from before the load goes over anything; else the state's own
+ * stays if it has an account, which is how an account only a state still has
+ * comes back; else the table alone is kept.
+ *
+ * Held in memory for the length of the load only, and never logged: there is
+ * the passcode and key material in it.  Both run on the main loop with the VM
+ * stopped, inside the load request.
  */
-#define ACCOUNTS_SIZE     1024        /* the two sectors the table is in */
+#define KEEP_OFFSET       0x1000      /* sectors 8 to 0xD */
+#define KEEP_SIZE         0xC00
+#define KEEP_TABLE        (ACCOUNTS_OFFSET - KEEP_OFFSET)
 
-static uint8_t g_kept[ACCOUNTS_SIZE];
+static uint8_t g_kept[KEEP_SIZE];
 static bool g_have_kept;
 
-static bool has_account(const uint8_t *table)
+static bool has_account(const uint8_t *kept)
 {
     for (int i = 0; i < MAX_ACCOUNTS; i++) {
-        const uint8_t *rec = table + 12 + i * ACCOUNT_SIZE;
+        const uint8_t *rec = kept + KEEP_TABLE + 12 + i * ACCOUNT_SIZE;
         if (printable(rec + 0x0C, 16) && printable(rec + 0x24, 20)) {
             return true;
         }
@@ -369,10 +379,16 @@ static bool has_account(const uint8_t *table)
     return false;
 }
 
+static bool is_complete(const uint8_t *kept)
+{
+    return has_account(kept) && !buffer_is_zero(kept + 0x200, 0x200) &&
+           !buffer_is_zero(kept + 0x600, 0x200);
+}
+
 void xemu_xboxlive_before_load(void)
 {
     BlockBackend *blk = blk_by_name("ide0-hd0");
-    g_have_kept = blk && blk_pread(blk, ACCOUNTS_OFFSET, ACCOUNTS_SIZE,
+    g_have_kept = blk && blk_pread(blk, KEEP_OFFSET, KEEP_SIZE,
                                    g_kept, 0) >= 0 && has_account(g_kept);
 }
 
@@ -384,18 +400,21 @@ static void kept_flushed(void *opaque, int ret)
 void xemu_xboxlive_after_load(void)
 {
     BlockBackend *blk = blk_by_name("ide0-hd0");
-    uint8_t now[ACCOUNTS_SIZE];
+    uint8_t now[KEEP_SIZE];
 
     if (g_have_kept && blk &&
-        blk_pread(blk, ACCOUNTS_OFFSET, ACCOUNTS_SIZE, now, 0) >= 0 &&
-        memcmp(now, g_kept, ACCOUNTS_SIZE) != 0) {
-        int r = blk_pwrite(blk, ACCOUNTS_OFFSET, ACCOUNTS_SIZE, g_kept, 0);
-        if (r < 0) {
-            kept_flushed(NULL, r);
-        } else {
-            /* Out to the image, or killing the app would lose it (seen
-             * 2026-12-27); in the background, so the load is no longer. */
-            blk_aio_flush(blk, kept_flushed, NULL);
+        blk_pread(blk, KEEP_OFFSET, KEEP_SIZE, now, 0) >= 0) {
+        int from = is_complete(g_kept) ? 0 : has_account(now) ? -1 : KEEP_TABLE;
+        if (from >= 0 && memcmp(now + from, g_kept + from, KEEP_SIZE - from)) {
+            int r = blk_pwrite(blk, KEEP_OFFSET + from, KEEP_SIZE - from,
+                               g_kept + from, 0);
+            if (r < 0) {
+                kept_flushed(NULL, r);
+            } else {
+                /* Out to the image, or killing the app would lose it (seen
+                 * 2026-12-27); in the background, so the load is no longer. */
+                blk_aio_flush(blk, kept_flushed, NULL);
+            }
         }
     }
     memset(now, 0, sizeof(now));
