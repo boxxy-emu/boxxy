@@ -13,7 +13,7 @@ import kotlin.math.sqrt
 
 /*
  * Halo 2 (Xbox) in guest memory.  Verified on the Thor 2026-12-28 in The
- * Armory and Cairo Station, with the game's 1.5 update (tools/halo-map/live.py
+ * Armory and Cairo Station, with the game as on the disc and with its 1.5 update (tools/halo-map/live.py
  * and h2.py have the same reads, for the Mac viewer):
  *
  *  - Tag index at 0x61000: the tag table's address at +8, the scenario's tag id
@@ -47,6 +47,11 @@ import kotlin.math.sqrt
  *    hold the languages' strings from +392, 28 bytes each: where the
  *    strings' entries are (id, offset into the text), the text, how many, its size,
  *    .., and at +24 1 for the language in use.  The text is UTF-8.
+ *  - The players' profiles are in the program's own data, elsewhere in each version
+ *    of it ([PROFILES], by the program's date at 0x10114): flags (0x10 in use), the
+ *    name in UTF-16 at +0x20, the level played last +0x74, and from +0x104, for each
+ *    difficulty, the furthest level finished or -1 (the game's own profile screen
+ *    takes the highest of them).  Levels go by number: 101 is 01a, 105 is 01b.
  */
 internal class Halo2Live : HaloSource {
     private var level: Halo2Level? = null
@@ -97,8 +102,20 @@ internal class Halo2Live : HaloSource {
         Halo2Geometry(ref).build()
     } catch (e: IndexOutOfBoundsException) { null }
 
-    /** Not found in memory yet. */
-    override fun profile(): HaloProfile? = null
+    /** The first player's profile, null with none in use. */
+    override fun profile(): HaloProfile? {
+        val at = PROFILES[readProgram(PROGRAM_DATE, 4)?.getInt(0) ?: return null] ?: return null
+        val p = readProgram(at, 0x114) ?: return null
+        if (p.getInt(0) and 0x10 == 0) return null
+        val name = StringBuilder()
+        for (i in 0 until 16) { val c = p.getShort(0x20 + 2 * i).toInt().toChar(); if (c == '\u0000') break; name.append(c) }
+        if (name.isEmpty() || name.length > 15 || name.any { it < ' ' }) return null
+        val furthest = List(4) { p.getInt(0x104 + 4 * it) }
+        // The Heretic is 1, and not in the list: there is nothing to play in it.
+        if (furthest.any { it != -1 && it != HERETIC && it !in Halo2Level.NUMBERS }) return null
+        val done = furthest.maxOf { Halo2Level.NUMBERS.indexOf(it) }
+        return HaloProfile(name.toString(), Halo2Level.NUMBERS.indices.map { it <= done }, Halo2Level.NUMBERS.indexOf(p.getInt(0x74)))
+    }
 
     private fun entry(id: Long) = tags + (id and 0xFFFF) * 16
 
@@ -336,6 +353,10 @@ internal class Halo2Live : HaloSource {
         const val TAG_INDEX = 0x61000L
         const val PLAYERS_HDR = 0x2D499F0L
         const val OBJECT_HDR = 0x2D83EB4L
+        const val PROGRAM_DATE = 0x10114L
+        /** Where the profiles are, by the program's date: the disc's, and the 1.5 update's. */
+        val PROFILES = mapOf(0x4158CC50 to 0x54E8E0L, 0x4600A62B to 0x55D770L)
+        const val HERETIC = 1
         const val CINEMATIC = 0x2F509D0L
         const val OBJECTIVES = 0x2F509BCL
         const val SCNR = 0x73636E72; const val UNIC = 0x756E6963; const val MATG = 0x6D617467
@@ -396,15 +417,19 @@ internal class Halo2Level(val map: String, val cutscenes: Set<Int>) {
 
         fun of(firstSection: Long): Halo2Level? = LEVELS[firstSection]
 
+        /** In the order they are played: High Charity comes after Uprising. */
         val NAMES = mapOf(
             "01a_tutorial" to "The Armory", "01b_spacestation" to "Cairo Station",
             "03a_oldmombasa" to "Outskirts", "03b_newmombasa" to "Metropolis",
             "04a_gasgiant" to "The Arbiter", "04b_floodlab" to "The Oracle",
             "05a_deltaapproach" to "Delta Halo", "05b_deltatowers" to "Regret",
             "06a_sentinelwalls" to "Sacred Icon", "06b_floodzone" to "Quarantine Zone",
-            "07a_highcharity" to "Gravemind", "07b_forerunnership" to "High Charity",
-            "08a_deltacliffs" to "Uprising", "08b_deltacontrol" to "The Great Journey",
+            "07a_highcharity" to "Gravemind", "08a_deltacliffs" to "Uprising",
+            "07b_forerunnership" to "High Charity", "08b_deltacontrol" to "The Great Journey",
         )
+
+        /** The game's own numbers for them. */
+        val NUMBERS = NAMES.keys.map { it.take(2).toInt() * 100 + if (it[2] == 'a') 1 else 5 }
     }
 }
 

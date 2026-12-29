@@ -63,6 +63,21 @@ data class HaloSnapshot(
     val vitals: HaloVitals? = null,
 )
 
+/**
+ * [len] bytes of the running game's own program or data at [va], within one
+ * page: it is not at a fixed physical address, so by the page tables.
+ */
+internal fun readProgram(va: Long, len: Int): ByteBuffer? {
+    if ((va and 0xFFF) + len > 0x1000) return null
+    val pde = GuestRam.read(PAGE_DIRECTORY + (va shr 22) * 4, 4)?.let { u32(it, 0) } ?: return null
+    if (pde and 0x81L != 1L) return null                        // there, and not one large page
+    val pte = GuestRam.read((pde and 0xFFFFF000L) + ((va shr 12) and 1023) * 4, 4)?.let { u32(it, 0) } ?: return null
+    if (pte and 1L == 0L) return null
+    return GuestRam.read((pte and 0xFFFFF000L) + (va and 0xFFF), len)
+}
+
+private const val PAGE_DIRECTORY = 0xF000L
+
 /** What Halo's HUD says about the player. */
 data class HaloVitals(
     /** 1 is full; an overshield goes up to 3. */
@@ -348,11 +363,7 @@ internal class HaloLive : HaloSource {
      * goes through the page tables.
      */
     override fun profile(): HaloProfile? {
-        val pde = GuestRam.read(PAGE_DIRECTORY + (PROFILE shr 22) * 4, 4)?.let { u32(it, 0) } ?: return null
-        if (pde and 0x81L != 1L) return null                        // there, and not one large page
-        val pte = GuestRam.read((pde and 0xFFFFF000L) + ((PROFILE shr 12) and 1023) * 4, 4)?.let { u32(it, 0) } ?: return null
-        if (pte and 1L == 0L) return null
-        val p = GuestRam.read((pte and 0xFFFFF000L) + (PROFILE and 0xFFF), 0x30) ?: return null
+        val p = readProgram(PROFILE, 0x30) ?: return null
         if (u32(p, 0) and 0x80000000L == 0L) return null            // none loaded
         val name = StringBuilder()
         for (i in 0 until 12) { val c = p.getShort(4 + 2 * i).toInt().toChar(); if (c == '\u0000') break; name.append(c) }
@@ -455,7 +466,6 @@ internal class HaloLive : HaloSource {
          *  (UTF-16, 11 characters at most) at +4, a byte per campaign level at
          *  +0x20, not 0 once finished, and the last level's number at +0x2A. */
         private const val PROFILE = 0x2E3420L
-        private const val PAGE_DIRECTORY = 0xF000L
         const val LEVEL_COUNT = 10
         const val PLAYERS_HDR = 0x213C50L
         const val OBJECT_HDR = 0xB9370L

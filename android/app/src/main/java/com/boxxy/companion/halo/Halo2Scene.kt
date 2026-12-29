@@ -47,7 +47,7 @@ import kotlin.math.sin
  * (android/tools/halo2-scene).  Finished images, only moved here, as the game may be busy with a cutscene meanwhile.
  */
 @Composable
-internal fun Halo2Scene(disc: String) {
+internal fun Halo2Scene(centred: Boolean, disc: String) {
     val context = LocalContext.current.applicationContext
     var art by remember { mutableStateOf(Halo2Art.ready) }
     var backup by remember { mutableStateOf(false) }
@@ -57,6 +57,8 @@ internal fun Halo2Scene(disc: String) {
         backup = art == null
     }
     val shown by animateFloatAsState(if (art != null || backup) 1f else 0f, tween(900), label = "scene")
+    /** The ship makes room for the campaign on the right. */
+    val aside by animateFloatAsState(if (centred) 0f else 1f, tween(900), label = "aside")
     var ms by remember { mutableLongStateOf(0L) }
     LaunchedEffect(Unit) {
         val start = withFrameMillis { it }
@@ -73,8 +75,10 @@ internal fun Halo2Scene(disc: String) {
             val x = (size.width - image.width * scale) / 2; val y = (size.height - image.height * scale) / 2
             val sway = wave(97f) * -x * 0.35f
             layer(image, x + sway, y, scale, alpha = alpha)
-            if (ship != null) layer(ship, size.width * (0.02f + 0.018f * wave(61f, 0.2f)) + sway,
-                                    size.height * (0.02f + 0.006f * wave(23f)), scale * SHIP, alpha = alpha)
+            fun between(a: Float, b: Float) = a + (b - a) * aside
+            if (ship != null) layer(ship, size.width * (between(0.02f, -0.12f) + between(0.018f, 0.01f) * wave(61f, 0.2f)) + sway,
+                                    size.height * (between(0.02f, 0.16f) + 0.006f * wave(23f)),
+                                    scale * between(SHIP, SHIP_ASIDE), alpha = alpha)
         }
         drawRect(PLAIN)
         city?.let { behind(it, shown) }
@@ -158,4 +162,4 @@ private const val FRAME_MS = 30L
 /** Drawn this much larger than the screen. */
 private const val MARGIN = 1.06f
 /** The ship's size to the sky's: with room to drift. */
-private const val SHIP = 0.96f
+private const val SHIP = 0.96f; private const val SHIP_ASIDE = 0.72f

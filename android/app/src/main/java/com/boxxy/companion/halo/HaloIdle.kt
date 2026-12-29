@@ -71,15 +71,15 @@ internal class ProfileStore(private val file: File) {
 /**
  * What the map's place shows outside a level (starting up, the main menu,
  * loading, a cutscene): the game's own [scene], and, once a profile is known,
- * its way through the campaign.
+ * its way through the campaign, in the right-hand [listWidth] of the screen.
  */
 @Composable
 internal fun HaloIdle(profile: HaloProfile?, levels: List<String>, hud: TextStyle, cyan: Color, background: Color,
-                      scene: @Composable (centred: Boolean) -> Unit) {
+                      listWidth: Float, scene: @Composable (centred: Boolean) -> Unit) {
     Box(Modifier.fillMaxSize().background(background)) {
         scene(profile == null)
         if (profile != null) {
-            Column(Modifier.align(Alignment.CenterEnd).fillMaxWidth(0.47f).padding(end = 14.dp)) {
+            Column(Modifier.align(Alignment.CenterEnd).fillMaxWidth(listWidth).padding(end = 14.dp)) {
                 Text(profile.name, style = hud.copy(fontSize = 17.sp, color = cyan), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 val done = profile.done.count { it }
                 Text("$done of ${levels.size} levels completed",

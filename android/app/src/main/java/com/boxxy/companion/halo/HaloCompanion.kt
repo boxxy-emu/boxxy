@@ -51,6 +51,8 @@ internal class HaloStyle(
     /** Behind everything outside a level; whether it has the screen to itself, and the game's disc. */
     val scene: @Composable (Boolean, String) -> Unit,
     val hud: @Composable (HaloVitals?, HaloVehicle?, String, String, TextStyle) -> Unit,
+    /** The campaign list's share of the screen's width, beside the [scene]. */
+    val listWidth: Float = 0.47f,
 )
 
 /** One of the Halo games: what the companion needs to know of it. */
@@ -417,7 +419,7 @@ class HaloCompanion internal constructor(private val context: Context, private v
                 Text(status.value, style = text.copy(fontSize = 13.sp, color = cyan.copy(alpha = 0.8f)),
                      modifier = Modifier.align(Alignment.Center))
             }
-            if (idle.value) HaloIdle(profile.value, game.levels.values.toList(), text, cyan, background) { game.style.scene(it, disc) }
+            if (idle.value) HaloIdle(profile.value, game.levels.values.toList(), text, cyan, background, game.style.listWidth) { game.style.scene(it, disc) }
             if (askClear.value) ClearPrompt(cyan)
         }
     }
@@ -494,8 +496,8 @@ class HaloCompanion internal constructor(private val context: Context, private v
         private val HALO2 = HaloStyle(PanelLook(Color(0xFF030A18), Color(0xFF5AA9FF), Color(0xFFCFE6FF),
             HUD.copy(letterSpacing = 1.2.sp, textGeometricTransform = TextGeometricTransform(scaleX = 1.12f)), caps = true),
             HaloMapColours(floatArrayOf(0.30f, 0.64f, 1f), floatArrayOf(0.07f, 0.32f, 0.72f), floatArrayOf(0.012f, 0.039f, 0.094f)),
-            { _, disc -> Halo2Scene(disc) },
-            { v, craft, speed, height, text -> Halo2Hud(v, craft, speed, height, text) })
+            { centred, disc -> Halo2Scene(centred, disc) },
+            { v, craft, speed, height, text -> Halo2Hud(v, craft, speed, height, text) }, listWidth = 0.41f)
 
         private fun dist(a: FloatArray, b: FloatArray): Float {
             val dx = a[0] - b[0]; val dy = a[1] - b[1]; val dz = a[2] - b[2]
