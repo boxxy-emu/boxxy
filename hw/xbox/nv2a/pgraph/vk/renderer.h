@@ -257,6 +257,8 @@ typedef struct TextureBinding {
     uint32_t submit_time;
     /* What the image holds instead of the game's own texture, or NULL. */
     const struct TextureReplacement *replacement;
+    /* Of the image's texels to the game's; for coordinates given in texels. */
+    float coord_scale;
 } TextureBinding;
 
 typedef struct QueryReport {

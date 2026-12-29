@@ -198,6 +198,9 @@ object NativeInterface {
     external fun addTexture(format: Int, width: Int, height: Int, hash: Long, scale: Int,
                             rects: IntArray, pixels: ByteArray): Boolean
 
+    /** The same, without an image: draw that texture enlarged with sharp edges.  [marks]: it is a meter's. */
+    external fun sharpenTexture(format: Int, width: Int, height: Int, hash: Long, marks: Boolean): Boolean
+
     /** Diagnostics (debuggable builds only): copy of guest physical memory. */
     external fun debugReadPhys(addr: Long, len: Int): ByteArray?
 

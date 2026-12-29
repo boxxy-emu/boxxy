@@ -570,7 +570,7 @@ static void update_shader_uniforms(PGRAPHState *pg)
                                        &psh_values);
     for (int i = 0; i < 4; i++) {
         assert(r->texture_bindings[i] != NULL);
-        float scale = r->texture_bindings[i]->key.scale;
+        float scale = r->texture_bindings[i]->coord_scale;
 
         BasicColorFormatInfo f_basic =
             kelvin_color_format_info_map[pg->vk_renderer_state

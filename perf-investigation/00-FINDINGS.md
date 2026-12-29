@@ -6643,3 +6643,26 @@ Empire, JSRF, THPS2x, a few seconds each; longer play still to do.
 **Trap:** `debug.xemu.tb_overlap` is read at launch and when a BENCHMARK starts,
 not at a state load. An A/B by loading states compared old with old and showed
 "no difference".
+
+## DM. HALO 2'S SHARP HUD: THE GAME'S OWN IMAGES, SHARPENED AS THEY LOAD (2026-12-28)
+
+Halo 2 has some 300 HUD images, too many to redraw as DJ did for Halo CE. The mod
+lists their sizes and hashes, and `texture-replace.c` enlarges each four times
+with steepened edges when it is uploaded. Only the shield bar is redrawn.
+
+- **The bright rims round used ammo** at 2x and up: a meter's blue channel holds
+  the order the rounds go out in, 0 outside them, and filtering blurs it past the
+  threshold at each edge. `marks` carries a round's value past its edges.
+- **Letters**: the game keeps those it has needed in one 256x256 linear A4R4G4B4
+  texture and adds to it, so it is matched by size and format ("any"), and only
+  the 32x32 tiles that changed are redone. It covers digits, messages, menus and
+  button pictures.
+- Linear textures are read by texel coordinates: the shader's `texScale` must be
+  the replacement's scale (`TextureBinding.coord_scale`).
+
+Cost on the Thor, on the NV2A thread, once per image: 0.5-4 ms for the usual ones;
+the letters 60 ms the first time, 22 ms after loading a state, 2-11 ms for new
+letters. Restructuring the loop for the vectoriser was 3x faster on the Mac, with
+identical output. Steady state, 100-frame BENCHMARK, slots 6 and 7, two runs each,
+separate launches: 32.7-33.0 ms with it, 32.7-32.8 without; both 30 fps. The largest
+scope images (271x174) have not been timed or seen in play.

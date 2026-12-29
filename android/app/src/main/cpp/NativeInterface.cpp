@@ -314,6 +314,17 @@ Java_com_boxxy_NativeInterface_addTexture(JNIEnv *env, jclass clazz, jint format
                                         (int)(r.size() / 4), (const uint8_t *)p.data(), p.size());
 }
 
+/* One of the game's textures to sharpen; before emulation starts. */
+extern "C" bool nv2a_add_texture_sharpening(unsigned int color_format, unsigned int width,
+                                            unsigned int height, uint64_t hash, bool marks);
+
+JNIEXPORT jboolean JNICALL
+Java_com_boxxy_NativeInterface_sharpenTexture(JNIEnv *env, jclass clazz, jint format, jint width,
+                                              jint height, jlong hash, jboolean marks) {
+    return width > 0 && height > 0 &&
+           nv2a_add_texture_sharpening(format, width, height, (uint64_t)hash, marks);
+}
+
 /* The game's mods, for when a save state is loaded (xemu_android_set_mods).
  * One element per patch; [original] and [patched] hold all their bytes, end
  * to end. */

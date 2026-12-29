@@ -1396,6 +1396,7 @@ static void create_dummy_texture(PGRAPHState *pg)
 
     r->dummy_texture = (TextureBinding){
         .key.scale = 1.0,
+        .coord_scale = 1.0,
         .image = texture_image,
         .current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         .allocation = texture_allocation,
@@ -1454,7 +1455,7 @@ find_replacement(PGRAPHState *pg, const TextureBinding *binding)
         return NULL;
     }
     return texture_replacement_find(
-        s->color_format, s->width, s->height,
+        s->color_format, s->width, s->height, s->pitch,
         (const uint8_t *)d->vram_ptr + binding->key.texture_vram_offset);
 }
 
@@ -1465,10 +1466,15 @@ choose_replacement(PGRAPHState *pg, TextureBinding *binding,
 {
     binding->replacement =
         surface_to_texture ? NULL : find_replacement(pg, binding);
+    binding->coord_scale = binding->key.scale;
     if (binding->replacement) {
+        binding->coord_scale = texture_replacement_scale(binding->replacement);
         texture_replacement_size(binding->replacement, &info->extent.width,
                                  &info->extent.height);
         info->mipLevels = texture_replacement_levels(binding->replacement);
+        if (texture_replacement_is_unpacked(binding->replacement)) {
+            info->format = VK_FORMAT_R8G8B8A8_UNORM;
+        }
     }
 }
 
@@ -1504,7 +1510,7 @@ static void upload_replacement(PGRAPHState *pg, TextureBinding *binding)
     g_autofree uint8_t *image = g_malloc(texture_replacement_bytes(t));
     texture_replacement_build(
         t, (const uint8_t *)d->vram_ptr + binding->key.texture_vram_offset,
-        image);
+        binding->key.state.pitch, image);
     memcpy(mapped, image, texture_replacement_bytes(t));
     vmaFlushAllocation(r->allocator, staging->allocation, 0, VK_WHOLE_SIZE);
     vmaUnmapMemory(r->allocator, staging->allocation);
@@ -1837,7 +1843,7 @@ static void create_texture(PGRAPHState *pg, int texture_idx)
         .viewType = state.cubemap ?
             VK_IMAGE_VIEW_TYPE_CUBE :
             dimensionality_to_vk_image_view_type[state.dimensionality],
-        .format = vkf.vk_format,
+        .format = image_create_info.format,
         .subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
         .subresourceRange.baseMipLevel = 0,
         .subresourceRange.levelCount = image_create_info.mipLevels,
