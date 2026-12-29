@@ -6666,3 +6666,72 @@ letters. Restructuring the loop for the vectoriser was 3x faster on the Mac, wit
 identical output. Steady state, 100-frame BENCHMARK, slots 6 and 7, two runs each,
 separate launches: 32.7-33.0 ms with it, 32.7-32.8 without; both 30 fps. The largest
 scope images (271x174) have not been timed or seen in play.
+
+## DN. MGS2 BY RESOLUTION: HALF PIXELS, AND THREE WAITS A FRAME FOR WANT OF DESCRIPTOR SETS (2026-12-29)
+
+100+ frame benchmarks, one launch per scale (`debug.xemu.surface_scale` is read
+at launch), order 1 2 3 then 3 2 1; both rounds shown. Build `4306ad9e4e`.
+
+| | fps | record (cpu) | fence | GPU busy |
+|---|---|---|---|---|
+| slot 1, 1x | 29.4, 29.5 | 13.0 ms | 10.9 ms | 31% |
+| slot 1, 2x | 25.5, 27.3 | 12.8 | 18.8 | 41% |
+| slot 1, 3x | 19.9, 20.0 | 13.0 | 28.8 | 50% |
+| slot 2, 1x | 42.0, 41.1 | 12.4 | 9.4 | 35% |
+| slot 2, 2x | 33.4, 33.4 | 11.8 | 16.4 | 52% |
+| slot 2, 3x | 27.5, 27.4 | 11.7 | 22.8 | 61% |
+
+- **Not a clock problem.** The GPU sat at 615 MHz (of 680) in every run.
+- Fence time fits ~8 ms fixed + ~2.3 ms per scale squared (slot 1): at 3x about
+  20 ms is per-pixel work.
+- **Slot 1 draws ~2,050 times a frame; there are 1,024 descriptor sets.** So
+  `pgraph_vk_update_descriptor_sets()` runs out twice a frame (`nbs` 2) and calls
+  `pgraph_vk_finish`, which submits **and waits**. Slot 2 (~1,780 draws): once.
+  The NV2A thread stands still while the GPU draws each part.
+
+**Next:** at that point submit without waiting and go on with a second set of
+descriptors, command buffer, uniform and staging space, splitting more often
+than every 1,024 draws. The most it can save is the recording time after the
+first submit: up to ~9-11 ms of slot 1's 50 (estimate ~25 fps), slot 2 past 30.
+Full frames in flight would be needed for slot 1 at 30.
+
+Not measured: what the 13 surface-to-texture copies a frame cost in slot 1 (5 in
+slot 2). They copy whole surfaces at the scale, and each ends a render pass.
+
+## DO. EARLY SUBMITS: MGS2 AT 3x +35-41% (2026-12-29)
+
+`submit_early()` (`vk/draw.c`) hands what is recorded to the GPU and goes on
+recording, without waiting. A batch is now up to 16 submits; everything the GPU
+may read (descriptor sets, uniform/index/inline staging, framebuffers, queries,
+vertex shadow) only grows over it, and is freed by the `pgraph_vk_finish()` that
+ends it. `in_command_buffer`, `submit_count` and `command_buffer_start_time`
+describe the batch, so the eviction and "needs a finish" checks are unchanged.
+Each submit copies only the staging data added since the last.
+Limits raised: descriptor sets 1,024 -> 4,096, framebuffers 50 -> 200, uniforms
+8 -> 16 MB.
+
+It submits at the first draw outside a render pass after 256 draws, or inside
+one after 768 (that splits the pass, an extra tile store and load).
+
+3x, one process, toggled, order on off on off, 100-frame benchmarks:
+
+| | off | on | fence off -> on |
+|---|---|---|---|
+| MGS2 slot 1 | 19.7, 19.8 fps | 27.6, 27.9 | 29.0 -> 11.2 ms |
+| MGS2 slot 2 | 27.2, 26.5 | 36.5, 36.2 | 22.8 -> 0.6 |
+
+- DN's estimate for slot 1 (~25) was low: DN counted only the recording after
+  the first forced finish; now the GPU starts after ~256 draws.
+- Slot 2's fence of 0.6 ms means the GPU is no longer waited for there.
+- No gain, no loss where the game is capped or draws little: Halo CE slots 5, 1,
+  Halo 2 slots 6, 7, KOTOR slots 1, 2, Jade Empire's title. Recording costs up to
+  ~1 ms more in Halo CE slot 5 (10.8 -> 11.7-12.3), inside a 30 fps cap.
+- Pictures on and off looked the same in those, and MGS2's slot 1 scene shot for
+  shot. No crash or assert with a submit every 16 draws (all 16 used per batch).
+- JSRF and THPS2x: only their opening videos were seen. No long play yet.
+
+`debug.xemu.early_submit` is the number of draws (256), 0 for the old way; read
+every 10 s, and logged as `vk-early-submit:` when it changes.
+
+**Next for slot 1:** 11 ms of waiting is left at the end of the frame; only whole
+frames in flight (C17) would remove it.

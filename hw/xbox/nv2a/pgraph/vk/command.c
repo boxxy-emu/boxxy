@@ -42,6 +42,15 @@ static void destroy_command_pool(PGRAPHState *pg)
     vkDestroyCommandPool(r->device, r->command_pool, NULL);
 }
 
+/* The buffers for the batch's submit number n. */
+void pgraph_vk_use_command_buffers(PGRAPHVkState *r, int n)
+{
+    assert(!r->in_aux_command_buffer);
+    r->batch_submit = n;
+    r->command_buffer = r->command_buffers[2 * n];
+    r->aux_command_buffer = r->command_buffers[2 * n + 1];
+}
+
 static void create_command_buffers(PGRAPHState *pg)
 {
     PGRAPHVkState *r = pg->vk_renderer_state;
@@ -55,8 +64,7 @@ static void create_command_buffers(PGRAPHState *pg)
     VK_CHECK(
         vkAllocateCommandBuffers(r->device, &alloc_info, r->command_buffers));
 
-    r->command_buffer = r->command_buffers[0];
-    r->aux_command_buffer = r->command_buffers[1];
+    pgraph_vk_use_command_buffers(r, 0);
 }
 
 static void destroy_command_buffers(PGRAPHState *pg)

@@ -692,6 +692,15 @@ static void tex_stats_maybe_log(void)
                                 v[0] == '0');
         }
         {
+            extern int g_vk_early_submit;  /* vk/draw.c submit_early() */
+            int n = __system_property_get("debug.xemu.early_submit", v) > 0 ?
+                        atoi(v) : 256;
+            if (n != g_vk_early_submit) {
+                fprintf(stderr, "vk-early-submit: %d\n", n);
+                g_vk_early_submit = n;
+            }
+        }
+        {
             extern int g_nv2a_ubo_cmp;
             extern uint64_t g_nv2a_ubo_updates, g_nv2a_ubo_changed,
                 g_nv2a_ubo_missed;

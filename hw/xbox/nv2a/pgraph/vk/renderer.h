@@ -107,6 +107,7 @@ typedef struct StorageBuffer {
     VmaAllocation allocation;
     VkMemoryPropertyFlags properties;
     size_t buffer_offset;
+    size_t synced_offset; /* staging: what earlier submits copied */
     size_t buffer_size;
     uint8_t *mapped;
 } StorageBuffer;
@@ -378,6 +379,8 @@ typedef struct PGRAPHVkComputeState {
     ComputePipeline *pipeline_cache_entries;
 } PGRAPHVkComputeState;
 
+#define MAX_BATCH_SUBMITS 16
+
 typedef struct PGRAPHVkState {
     uint32_t vk_api_version;
     VkInstance instance;
@@ -410,10 +413,14 @@ typedef struct PGRAPHVkState {
 
     VkQueue queue;
     VkCommandPool command_pool;
-    VkCommandBuffer command_buffers[2];
+    /* One pair (main, aux) and semaphore for each submit of a batch: see
+     * submit_early() in draw.c. */
+    VkCommandBuffer command_buffers[2 * MAX_BATCH_SUBMITS];
+    VkSemaphore command_buffer_semaphores[MAX_BATCH_SUBMITS];
+    int batch_submit;
+    int draws_since_submit;
 
     VkCommandBuffer command_buffer;
-    VkSemaphore command_buffer_semaphore;
     VkFence command_buffer_fence;
     unsigned int command_buffer_start_time;
     bool in_command_buffer;
@@ -422,7 +429,7 @@ typedef struct PGRAPHVkState {
     VkCommandBuffer aux_command_buffer;
     bool in_aux_command_buffer;
 
-    VkFramebuffer framebuffers[50];
+    VkFramebuffer framebuffers[200];
     int framebuffer_index;
     bool framebuffer_dirty;
 
@@ -441,8 +448,9 @@ typedef struct PGRAPHVkState {
 
     VkDescriptorPool descriptor_pool;
     VkDescriptorSetLayout descriptor_set_layout;
-    VkDescriptorSet descriptor_sets[1024];
+    VkDescriptorSet descriptor_sets[4096];
     int descriptor_set_index;
+    int max_descriptor_sets; /* used before a batch must end */
 
     StorageBuffer storage_buffers[BUFFER_COUNT];
 
@@ -582,6 +590,7 @@ VkDeviceSize pgraph_vk_append_to_buffer(PGRAPHState *pg, int index, void **data,
 // command.c
 void pgraph_vk_init_command_buffers(PGRAPHState *pg);
 void pgraph_vk_finalize_command_buffers(PGRAPHState *pg);
+void pgraph_vk_use_command_buffers(PGRAPHVkState *r, int n);
 VkCommandBuffer pgraph_vk_begin_single_time_commands(PGRAPHState *pg);
 void pgraph_vk_end_single_time_commands(PGRAPHState *pg, VkCommandBuffer cmd);
 
