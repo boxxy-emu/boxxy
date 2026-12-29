@@ -680,6 +680,18 @@ static void tex_stats_maybe_log(void)
                                v[0] == '0');
         }
         {
+            extern int g_vk_vtx_shadow;  /* vk/draw.c resolve_vertex_ram_range() */
+            extern uint64_t g_vk_vtx_redirects, g_vk_vtx_redirect_bytes,
+                g_vk_vtx_shadow_full;
+            fprintf(stderr, "vk-vtxshadow: mode %d | redirects %" PRIu64
+                    " (%" PRIu64 " KB) full %" PRIu64 "\n", g_vk_vtx_shadow,
+                    g_vk_vtx_redirects, g_vk_vtx_redirect_bytes / 1024,
+                    g_vk_vtx_shadow_full);
+            g_vk_vtx_redirects = g_vk_vtx_redirect_bytes = 0;
+            g_vk_vtx_shadow = !(__system_property_get("debug.xemu.vtx_shadow", v) > 0 &&
+                                v[0] == '0');
+        }
+        {
             extern int g_nv2a_ubo_cmp;
             extern uint64_t g_nv2a_ubo_updates, g_nv2a_ubo_changed,
                 g_nv2a_ubo_missed;

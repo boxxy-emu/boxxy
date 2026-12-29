@@ -6558,3 +6558,53 @@ vCPU 333 / 317 / 330, 30 fps in all. The vCPU difference has the opposite sign i
 an earlier off / on / off set (3930 / 3800 / 3990 ms in 12 s), so it is noise.
 That earlier set, from `/proc/.../stat`, showed the NV2A thread at 1290 / 710 /
 1270 ms, a saving that was not there: use schedstat, not utime+stime, for it.
+
+## DK. MGS2 AT 15-23 FPS: WAITING FOR THE GPU AT EVERY VERTEX REWRITE (2026-12-28)
+
+User captures at 3x: MGS2 slots 1 (tanker cutscene) and 2 (deck, in play),
+KOTOR slots 1 and 2, Halo 2 slot 8.
+
+**MGS2 is not short of vCPU, though it looks it.** The vCPU thread is busy, but
+72% / 57% of its samples (slots 1 / 2) are one three-instruction loop,
+`4e04c0: mov eax,[63ffb8]; test eax,eax; je 4e04c0`: the game waits for a
+callback it queued in the push buffer, so for the NV2A to reach that point.
+The NV2A thread is idle most of the time too. `nvf` per frame, slot 1: cpu
+14-16 ms, **fence 33-41 ms, 28-37 finishes with reason `vb`** (slot 2: 13-14,
+24-28, 18-22). The GPU was 40-46% busy.
+
+`vb` is `pgraph_vk_update_vertex_ram_buffer()`: vertex data was rewritten while
+queued draws still had to read the old, so everything was submitted and waited
+for. MGS2 rewrites small vertex areas all through a frame.
+
+**Fix:** the new data goes to a 16 MB area after guest memory in the same
+buffer, and that draw's bindings are shifted to it; the queued draws keep the
+old copy. At the next submit the redirected pages are marked stale and copied
+in place when next used. `resolve_vertex_ram_range()` in vk/draw.c;
+`debug.xemu.vtx_shadow=0` is the old way (read every 10 s); `vk-vtxshadow:`
+counts redirects.
+
+A/B in one process, 100-frame benchmarks, order 1 0 1 0 (slot 2), 1 0 (slot 1):
+
+| scene, 3x | old | new |
+|---|---|---|
+| MGS2 slot 2 | 21.7, 22.0 fps | 27.0, 26.4 |
+| MGS2 slot 1 | 14.6 | 19.8 |
+| Halo 2 slot 6 | 30.0 (2.0 vb/frame) | 30.0 (0) |
+| Halo CE slot 5 | 26.1 (4.8 vb/frame) | 28.0 (0), one run each |
+
+`vb` finishes 0 in every "new" run. Same picture in all four scenes. No
+other games checked yet.
+
+**What is left in MGS2:** cpu 14 ms, then fence 29 ms (slot 1): the GPU only
+starts once the whole frame is recorded, so the two add up. This is the case CG
+said would justify frames in flight (cpu + fence over 30 ms). At 1x the OLD
+code ran slot 2 at 29.9 fps and slot 1 at 19.7.
+
+**KOTOR is a different problem: vCPU.** Same speed at 1x and 3x (~25 fps slot 1).
+~450 writes a frame hit a page that holds translated code (0x4406000), 2,800
+blocks retranslated a frame in slow frames. `tlb_reset_dirty` 10.3% of the
+vCPU, `do_tb_phys_invalidate` 4.9%, `flush_idcache_range` 3.2%, code lookup
+~9%. No hot loop. Not investigated further.
+
+**Halo 2 slot 8: vCPU too**, 22-30 fps for the few seconds the player lives.
+Flat profile; TB lookup ~10% (`qht_lookup_custom` 5.3%), SSE float helpers ~7%.

@@ -449,6 +449,14 @@ typedef struct PGRAPHVkState {
     unsigned long *uploaded_bitmap;
     size_t bitmap_size;
 
+    /* Vertex data rewritten while queued draws still read the old: see
+     * resolve_vertex_ram_range() in draw.c. */
+    hwaddr vertex_attribute_starts[NV2A_VERTEXSHADER_ATTRIBUTES];
+    uint32_t *vertex_shadow_pages;       /* page -> page in the buffer, 0: its own */
+    unsigned long *vertex_stale_bitmap;  /* in-place copy older than guest memory */
+    size_t vertex_shadow_used;           /* pages */
+    unsigned int vertex_shadow_resets;
+
     VkVertexInputAttributeDescription vertex_attribute_descriptions[NV2A_VERTEXSHADER_ATTRIBUTES];
     int vertex_attribute_to_description_location[NV2A_VERTEXSHADER_ATTRIBUTES];
     int num_active_vertex_attribute_descriptions;
@@ -588,6 +596,9 @@ void pgraph_vk_bind_vertex_attributes(NV2AState *d, unsigned int min_element,
                                       unsigned int inline_stride,
                                       unsigned int provoking_element);
 void pgraph_vk_bind_vertex_attributes_inline(NV2AState *d);
+/* Room after guest memory in BUFFER_VERTEX_RAM, for redirected vertex data. */
+#define VERTEX_SHADOW_SIZE (16 * 1024 * 1024)
+void pgraph_vk_reset_vertex_shadow(PGRAPHVkState *r);
 void pgraph_vk_update_vertex_ram_buffer(PGRAPHState *pg, hwaddr offset, void *data,
                                     VkDeviceSize size);
 VkDeviceSize pgraph_vk_update_index_buffer(PGRAPHState *pg, void *data,
