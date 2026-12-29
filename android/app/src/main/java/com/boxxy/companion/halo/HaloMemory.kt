@@ -83,14 +83,41 @@ data class HaloVehicle(val name: String, val health: Float)
 data class HaloWeapon(val name: String, val loaded: Int, val reserve: Int, val size: Int, val battery: Int?,
                       /** 0 cool, 1 overheated. */ val heat: Float)
 
-/** An object in guest RAM: its address, and whether it is a vehicle. */
-class HaloBody(val addr: Long, val vehicle: Boolean)
+/** An object in guest RAM: its address, whether it is a vehicle, and where in it
+ *  its position, facing and up are. */
+class HaloBody(val addr: Long, val vehicle: Boolean, val posAt: Int = 0x0C, val fwdAt: Int = 0x24, val upAt: Int = 0x30) {
+    /** Which way it faces, from the start of the object. */
+    fun heading(o: ByteBuffer): FloatArray {
+        val f = FloatArray(3) { o.getFloat(fwdAt + 4 * it) }
+        if (vehicle) {
+            /* The way it is headed, also with the nose straight up or down,
+             * where the facing has no direction on the map but the roof does. */
+            val z = f[2]
+            f[0] -= z * o.getFloat(upAt); f[1] -= z * o.getFloat(upAt + 4)
+        }
+        return f
+    }
+    /** How much of the object that takes. */
+    val size get() = maxOf(posAt, fwdAt, upAt) + 12
+}
+
+/** A Halo game's state, read from guest RAM on the companion's thread. */
+internal interface HaloSource {
+    /** Now; null with no level loaded. */
+    fun tick(): HaloSnapshot?
+    /** The section's geometry, built from what is in RAM; null if it does not parse. */
+    fun load(ref: HaloSectionRef): HaloSection?
+    /** The player profile in use, or null. */
+    fun profile(): HaloProfile?
+}
 
 enum class HaloMarkerKind { ENEMY, ALLY, NEUTRAL, VEHICLE, WEAPON, HEALTH }
 
 data class HaloMarker(val kind: HaloMarkerKind, val x: Float, val y: Float, val z: Float)
 
-class HaloLive {
+internal class HaloLive : HaloSource {
+    override fun load(ref: HaloSectionRef) = HaloSection.load(this, ref)
+
     private var key: Pair<Long, Int>? = null
     private var tagsAt = 0L
     private var tagArray = 0L
@@ -320,7 +347,7 @@ class HaloLive {
      * in the game's own data, which is not at a fixed physical address: this
      * goes through the page tables.
      */
-    internal fun profile(): HaloProfile? {
+    override fun profile(): HaloProfile? {
         val pde = GuestRam.read(PAGE_DIRECTORY + (PROFILE shr 22) * 4, 4)?.let { u32(it, 0) } ?: return null
         if (pde and 0x81L != 1L) return null                        // there, and not one large page
         val pte = GuestRam.read((pde and 0xFFFFF000L) + ((PROFILE shr 12) and 1023) * 4, 4)?.let { u32(it, 0) } ?: return null
@@ -395,7 +422,7 @@ class HaloLive {
     private var weaponCarries = 0
     private var weaponSize = 0
 
-    fun tick(): HaloSnapshot? {
+    override fun tick(): HaloSnapshot? {
         // Reloads the level's tables when the tag index changes (a new level, or a load).
         val now = System.currentTimeMillis()
         if (!loadTags(now)) { key = null; return null }
@@ -411,29 +438,18 @@ class HaloLive {
          * relative to it, and put the map at the level's origin. */
         val (o, vehicle, addr) = GuestRam.read(obj, HEAD)?.let { root(it, obj) } ?: return HaloSnapshot(map, section, -1, null, null, objective = goal)
         val pos = floatArrayOf(o.getFloat(0x0C), o.getFloat(0x10), o.getFloat(0x14))
-        val fwd = heading(o, vehicle != NONE)
+        val body = HaloBody(addr, vehicle != NONE)
+        val fwd = body.heading(o)
         if (pos.any { it.isNaN() || it > 1e5f || it < -1e5f }) return HaloSnapshot(map, section, -1, null, null, objective = goal)
         val cluster = u16(o, 0x4C).let { if (it == 0xFFFF) -1 else it }
         return HaloSnapshot(map, section, cluster, pos, fwd,
                             vehicle != NONE && flies(u32(o, 0)),
                             if (vehicle != NONE) speed(o) else null,
                             if (vehicle != NONE) HaloVehicle(vehicleName(u32(o, 0)), o.getFloat(0x90).coerceIn(0f, 1f)) else null, markers(pos, vehicle), waypoints(), goal,
-                            HaloBody(addr, vehicle != NONE), vitals())
+                            body, vitals())
     }
 
     companion object {
-        /** Which way an object faces. */
-        fun heading(o: ByteBuffer, vehicle: Boolean): FloatArray {
-            val f = floatArrayOf(o.getFloat(0x24), o.getFloat(0x28), o.getFloat(0x2C))
-            if (vehicle) {
-                /* The way it is headed, also with the nose straight up or down,
-                 * where the facing has no direction on the map but the roof does. */
-                val z = f[2]
-                f[0] -= z * o.getFloat(0x30); f[1] -= z * o.getFloat(0x34)
-            }
-            return f
-        }
-
         const val TAG_INDEX = 0x3A6000L
         /** Virtual: a handle (its top bit set with a profile loaded), the name
          *  (UTF-16, 11 characters at most) at +4, a byte per campaign level at
@@ -507,8 +523,11 @@ class HaloSection(
     val clusters: Int,
     /** The distinct sets of rooms faces border, each sorted. */
     val roomSets: Array<IntArray>,
+    /** For each room, those under a large opening in its floor; empty if not known. */
+    private val drops: Array<IntArray> = emptyArray(),
 ) {
     val edges get() = eang.size
+    fun below(c: Int): IntArray = drops.getOrElse(c) { NONE }
     val tris get() = triUp.size
 
     /** Per room: min x, y, z, max x, y, z (empty: min > max). */
@@ -544,6 +563,7 @@ class HaloSection(
     val outdoor = triMat.any { it == NATURAL }
 
     companion object {
+        private val NONE = IntArray(0)
         const val NO_ROOMS = -1
         const val OTHER = 0; const val NATURAL = 1; const val WATER = 2; const val INVISIBLE = 3; const val GLASS = 4
 
@@ -553,7 +573,7 @@ class HaloSection(
         private const val WATER_TYPE = 28; private const val GLASS_TYPE = 9
 
         /** Build [ref]'s geometry from its BSP block in guest RAM; null if it does not parse. */
-        fun load(live: HaloLive, ref: HaloSectionRef): HaloSection? = try {
+        internal fun load(live: HaloLive, ref: HaloSectionRef): HaloSection? = try {
             parse(live, ref)
         } catch (e: IndexOutOfBoundsException) { null }
 

@@ -48,10 +48,8 @@ interface GameCompanion {
 
     companion object {
         /** The companion for a game, by its per-game settings key ("t" + title ID). */
-        fun forGame(context: Context, gameKey: String): GameCompanion? = when (gameKey) {
-            HaloCompanion.GAME_KEY -> HaloCompanion(context.applicationContext)
-            else -> null
-        }
+        fun forGame(context: Context, gameKey: String): GameCompanion? =
+            HaloCompanion.forGame(context.applicationContext, gameKey)
     }
 }
 

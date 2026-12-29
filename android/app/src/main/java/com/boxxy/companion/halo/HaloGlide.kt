@@ -27,7 +27,7 @@ internal class HaloGlide {
     private val vel = FloatArray(3)
     private var frameAt = 0L
     private var placed = false
-    private val buf = ByteBuffer.allocateDirect(0x3C).order(ByteOrder.LITTLE_ENDIAN)
+    private val buf = ByteBuffer.allocateDirect(0x200).order(ByteOrder.LITTLE_ENDIAN)
 
     fun reset() { placed = false }
 
@@ -39,10 +39,10 @@ internal class HaloGlide {
         val seen = model.pos ?: run { placed = false; moving = false; return false }
         var at = seen; var fwd = model.fwd
         val body = model.body
-        if (body != null && NativeInterface.readGuestRam(body.addr, buf, buf.capacity())) {
-            val p = FloatArray(3) { buf.getFloat(0x0C + 4 * it) }
+        if (body != null && NativeInterface.readGuestRam(body.addr, buf, body.size)) {
+            val p = FloatArray(3) { buf.getFloat(body.posAt + 4 * it) }
             /* The object can be gone since: only a place near the one checked will do. */
-            if ((0..2).all { abs(p[it] - seen[it]) < JUMP }) { at = p; fwd = HaloLive.heading(buf, body.vehicle) }
+            if ((0..2).all { abs(p[it] - seen[it]) < JUMP }) { at = p; fwd = body.heading(buf) }
         }
         val to = if (fwd != null && abs(fwd[0]) + abs(fwd[1]) > 0.01f)
             (atan2(fwd[1], fwd[0]) * 180 / PI).toFloat() else heading

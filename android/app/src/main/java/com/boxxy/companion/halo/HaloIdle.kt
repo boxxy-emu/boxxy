@@ -74,7 +74,7 @@ internal class ProfileStore(private val file: File) {
  * profile is known, its way through the campaign.
  */
 @Composable
-internal fun HaloIdle(profile: HaloProfile?, levels: List<String>, hud: TextStyle, cyan: Color) {
+internal fun HaloIdle(profile: HaloProfile?, levels: List<String>, hud: TextStyle, cyan: Color, background: Color) {
     var ms by remember { mutableLongStateOf(0L) }
     LaunchedEffect(Unit) {
         val start = withFrameMillis { it }
@@ -85,7 +85,7 @@ internal fun HaloIdle(profile: HaloProfile?, levels: List<String>, hud: TextStyl
         val r = Random(12)
         List(90) { floatArrayOf(r.nextFloat(), r.nextFloat(), 0.12f + 0.45f * r.nextFloat() * r.nextFloat(), 0.6f + r.nextFloat()) }
     }
-    Box(Modifier.fillMaxSize().background(Color(0xFF04070D))) {
+    Box(Modifier.fillMaxSize().background(background)) {
         Canvas(Modifier.fillMaxSize()) {
             for (s in stars) drawCircle(Color.White.copy(alpha = s[2]), s[3] * density * 0.6f, Offset(s[0] * size.width, s[1] * size.height))
             val centre = if (profile == null) Offset(size.width / 2, size.height / 2) else Offset(size.width * 0.255f, size.height / 2)
