@@ -116,6 +116,7 @@ void xemu_android_benchmark_start(int frames);
 
 /* Skip the Xbox startup animation; must be set before qemu_init(). */
 void xemu_android_set_skip_boot_anim(bool enabled);
+void xemu_android_set_resume_launch(bool resume);
 
 /* NAT networking and the guest's upstream DNS server; before qemu_init(). */
 void xemu_android_set_network(bool enabled, const char *dns);

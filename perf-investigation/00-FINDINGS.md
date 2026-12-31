@@ -6790,3 +6790,35 @@ Switches: `debug.xemu.queue_uploads`, `skip_cleared` (every 10 s),
 **Next for MGS2:** at 3x the GPU, ~18 ms a frame (70% busy); at 2x the vCPU
 (16.3 ms) and NV2A thread (12 ms), whose top cost is `tlb_reset_dirty` (12%),
 a scan of the whole TLB for each dirty page range (section 7).
+
+## DQ. THE SAVE LIBRARY: 10-20 MS A LOAD, NOTHING WRITTEN UNLESS A SAVE CHANGED (2026-12-31)
+
+Loading a state reverts the whole disk, in-game saves of every game included
+(seen on the user's own disk: Halo 2's and KOTOR's were gone from it, still in
+older states). `xemu_savelib.c` copies the saves before a load and puts the
+newest back at the next normal start.
+
+**File dates do not say whether a save changed.** Over the disks of 37 states,
+Halo's `blam.sav` has 7 contents and Halo 2's `profile` 3, each with one date.
+So contents are hashed, all of them, twice a load.
+
+One process, on and off in turn, 6 loads each, 4 saves (33 MB, mostly empty):
+
+| load | off | on | read | stored |
+|---|---|---|---|---|
+| Halo CE slot 1 | 63 ms (54-73) | 84 (77-93) | 70.6 -> 72.3 MB | 484 -> 492 KB |
+| MGS2 resume | 56 (48-87) | 66 (64-76) | 58.2 -> 59.9 MB | 484 -> 492 KB |
+
+A normal start: 13-15 ms, nothing written; 67-162 ms when it puts three saves
+back (2.8 MB). Library on storage: 1 MB for 33 MB of saves. KOTOR pads each save
+with zeros: written out in full, the same restore was 29.7 MB and the library 33.
+With 604 saves: 91 ms to check, 1.05 s once to put 602 back. No work while
+playing, saving a state, or leaving.
+
+Restoring a save without the game's `TDATA` folder is not enough: KOTOR said
+"unable to load game options". With it, as on a disk that never lost anything;
+its save, gone from the disk, loaded and played.
+
+Desktop runs on disk images made from the states: a restore cut off at each of
+its writes leaves the old or the new save; damaged disks (over 2,000 random
+ones) no bad memory access. `debug.xemu.savelib=0` turns it off.

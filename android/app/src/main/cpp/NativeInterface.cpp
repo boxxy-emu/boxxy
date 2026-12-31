@@ -447,6 +447,12 @@ Java_com_boxxy_NativeInterface_startBenchmark(JNIEnv *env, jclass clazz,
 }
 
 JNIEXPORT void JNICALL
+Java_com_boxxy_NativeInterface_setResumeLaunch(JNIEnv *env, jclass clazz,
+                                              jboolean resume) {
+    xemu_android_set_resume_launch((bool)resume);
+}
+
+JNIEXPORT void JNICALL
 Java_com_boxxy_NativeInterface_setSkipBootAnim(JNIEnv *env, jclass clazz,
                                               jboolean enabled) {
     xemu_android_set_skip_boot_anim((bool)enabled);

@@ -39,7 +39,7 @@ object Backup {
         "library_snapshot.json", "vk_pipeline_cache.bin",
     )
     private val DIRS = listOf(
-        "states", "resume", "slot_thumbs", "recordings", "artwork", "driver",
+        "states", "savelib", "resume", "slot_thumbs", "recordings", "artwork", "driver",
         "xboxlive", "shaders", "shaders_vk",
     )
     private const val PREFS_DIR = "shared_prefs"

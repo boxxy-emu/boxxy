@@ -102,6 +102,7 @@ add_library(xemu SHARED
     xemu_android.c
     xemu_adpf.c
     xemu_xboxlive.c
+    xemu_savelib.c
     ${CMAKE_CURRENT_SOURCE_DIR}/coroutine_android_asm.c
     ${XEMU_ROOT}/util/qemu-coroutine.c
     ${XEMU_ROOT}/util/qemu-coroutine-lock.c

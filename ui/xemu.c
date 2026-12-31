@@ -627,6 +627,30 @@ static const char *state_dir(void)
     return dir;
 }
 
+/* Set when a state is loaded as soon as the console exists: that load looks
+ * after the saves, and putting any back first would be for nothing. */
+bool g_android_resume_launch;
+
+void xemu_android_set_resume_launch(bool resume)
+{
+    g_android_resume_launch = resume;
+}
+
+/* As in xemu_savelib.h, which Meson's compile of this file can't see. */
+typedef enum {
+    SAVELIB_BEFORE_LOAD, SAVELIB_AFTER_LOAD, SAVELIB_START
+} SavelibWhen;
+void xemu_savelib(const char *hdd_path, SavelibWhen when);
+
+/* In-game saves outlive a load: xemu_savelib.c.  debug.xemu.savelib=0: off. */
+static void savelib(SavelibWhen when)
+{
+    char v[PROP_VALUE_MAX] = "";
+    if (!(__system_property_get("debug.xemu.savelib", v) > 0 && v[0] == '0')) {
+        xemu_savelib(g_config.sys.files.hdd_path, when);
+    }
+}
+
 static struct {
     MainThreadOp op;
     char         name[64];
@@ -695,6 +719,7 @@ static void main_thread_bh(void *opaque)
             vm_state_notify(false, RUN_STATE_RESTORE_VM);
         }
         xemu_xboxlive_before_load();
+        savelib(SAVELIB_BEFORE_LOAD);
         {
             bool handled;
             g_main_req.ok = xemu_fast_load(g_main_req.name, state_dir(),
@@ -706,6 +731,9 @@ static void main_thread_bh(void *opaque)
             }
         }
         xemu_xboxlive_after_load();
+        if (g_main_req.ok) {
+            savelib(SAVELIB_AFTER_LOAD);
+        }
         ALOGI("loadstate '%s': %lld ms, ok=%d", g_main_req.name,
               (long long)(qemu_clock_get_ms(QEMU_CLOCK_REALTIME) - lt0),
               g_main_req.ok);
@@ -4650,6 +4678,9 @@ static void *qemu_main(void *opaque)
     qemu_init(gArgc, gArgv);
     ALOGI("qemu_main: qemu_init returned. Starting main loop...");
 #if defined(__ANDROID__) || defined(ANDROID)
+    if (!g_android_resume_launch) {
+        savelib(SAVELIB_START);         /* before the console first runs */
+    }
     g_vm_hold_timer = timer_new_ms(QEMU_CLOCK_REALTIME, vm_hold_tick, NULL);
     vm_hold_tick(NULL);
     {

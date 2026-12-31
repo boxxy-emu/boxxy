@@ -269,6 +269,12 @@ object NativeInterface {
     external fun setSkipBootAnim(enabled: Boolean)
 
     /**
+     * This launch loads a save state right away, so the save library puts no
+     * in-game saves back first.  Must precede [startEmulation].
+     */
+    external fun setResumeLaunch(resume: Boolean)
+
+    /**
      * Networking for the emulated Xbox (NAT), and the upstream DNS server its
      * automatic DNS resolves through (an IPv4 address).  Read when the machine
      * is created: set before [startEmulation].

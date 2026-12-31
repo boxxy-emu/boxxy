@@ -1975,7 +1975,9 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
          * to save, and leaving must not replace the resume point. */
         root.post(prepareRunnable)
 
-        if (intent.getBooleanExtra(EXTRA_QUICK_RESUME, false)) {
+        val resume = intent.getBooleanExtra(EXTRA_QUICK_RESUME, false)
+        NativeInterface.setResumeLaunch(resume)
+        if (resume) {
             startQuickResume()
         }
 
