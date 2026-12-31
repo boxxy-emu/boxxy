@@ -2431,7 +2431,10 @@ extern unsigned long long xemu_mmio_reads, xemu_mmio_writes;
 extern unsigned long long xemu_notdirty_writes, xemu_notdirty_smc;
 extern unsigned long long xemu_smc_aborts, xemu_smc_page_only;
 extern int g_xemu_smc_self;
+extern unsigned long long xemu_tb_page_drops;
+extern int g_xemu_tb_drop;
 static unsigned long long s_bench_start_smca, s_bench_start_smcp;
+static unsigned long long s_bench_start_drops;
 extern void xemu_notdirty_top(uint64_t *page, unsigned long long *hits);
 extern void xemu_dump_guest_map(void);
 extern const char *xemu_map_dir;
@@ -2607,6 +2610,7 @@ void xemu_android_benchmark_start(int frames)
     }
     s_bench_start_nd = xemu_notdirty_writes;
     s_bench_start_ndsmc = xemu_notdirty_smc;
+    s_bench_start_drops = xemu_tb_page_drops;
     s_bench_start_smca = xemu_smc_aborts;
     s_bench_start_smcp = xemu_smc_page_only;
     s_bench_start_rep_i = xemu_rep_iters;
@@ -3355,6 +3359,9 @@ static void bench_tick(void)
           "tracking; this is what a fork skipping surface downloads avoids",
           (xemu_notdirty_writes - s_bench_start_nd) / s_bench_frames_total,
           (xemu_notdirty_smc - s_bench_start_ndsmc) / s_bench_frames_total);
+
+    ALOGI("bench: PAGE DROPS tb_drop=%d, %llu | since boot %llu", g_xemu_tb_drop,
+          xemu_tb_page_drops - s_bench_start_drops, xemu_tb_page_drops);
 
     ALOGI("bench: SMC smc_self=%d, running block abandoned %llu, only its page "
           "was hit %llu | since boot %llu, %llu",

@@ -6735,3 +6735,58 @@ every 10 s, and logged as `vk-early-submit:` when it changes.
 
 **Next for slot 1:** 11 ms of waiting is left at the end of the frame; only whole
 frames in flight (C17) would remove it.
+
+## DP. THREE HIDDEN COSTS: TEXTURE UPLOAD WAITS, ONE CODE BLOCK ON A DATA PAGE, SURFACES WRITTEN BACK TO BE CLEARED (2026-12-30)
+
+User: MGS2 slot 2 is still unplayable after DO, Halo 2 still drops (new slot 7).
+
+**DO judged MGS2 against the wrong number.** It is a 60 fps game that advances
+one step per frame, so 36 fps is 60% speed.
+
+**1. Texture uploads waited for the whole GPU queue (`queue_uploads`).** Each
+upload was a submit of its own followed by `vkQueueWaitIdle`, which after DO also
+waits for every draw submitted early. `fence` did not count it; `idle` in the
+`nvf:` lines now does. MGS2 slot 2: 2 uploads, 12.4 ms a frame -> 0.7. The data
+now stays in a 32 MB staging buffer for the batch, and the copy goes in a command
+buffer that runs before the draws recorded since the last submit, the order it
+had. Alone, slot 2 at 3x: 36.3, 36.3 -> 38.9, 39.1 fps.
+
+**2. One block made 51,000 stores a frame slow (`tb_drop`).** MGS2's guest page
+0x590000 holds data written all the time and a single block, 0x59055c. DL's mask
+made such a store cheap, not free: ~0.1 us, 5 ms a frame. After 1,024 missed
+stores for each block on the page, its blocks are dropped (`drop_page_with_data`,
+tb-maint.c); the stores then run at full speed until something there is executed.
+Not done under a running block of the same page (x87 state, see
+`g_xemu_smc_self`). Slot 2 at 2x, order 1 0 1 0: vCPU 21.4 -> 16.3 ms,
+46.0, 44.5 -> 53.0, 52.6 fps; traps 51,300 -> 4,300. At 3x no gain: the GPU
+limits it. Halo 2 slot 7: 21,800 -> 2,800 traps. KOTOR: 6,200 -> 3,600, same speed.
+
+**3. Halo 2 wrote surfaces back that it was about to clear (`skip_cleared`).** It
+puts two 160x120 colour surfaces, a 512x512 and a 384x640 depth surface in the
+same memory (0x2b1b000) every frame. Each change of use downloaded the old surface
+(up to 10.5 ms, waiting for the GPU) and uploaded those bytes into the new one.
+Before both shadow maps the game clears the whole surface, so
+`replace_surface()` / `clear_replaces()` (vk/surface.c) skip both copies when a
+clear of every channel covers the new surface and at least 90% of the old one.
+**Not exact:** the 384x640 map ends 64 KB short of the 512x512 one; that tail
+keeps older bytes in guest memory. Slot 7 at 3x, order 1 0 1 0: 30.1, 30.0 fps
+against 21.6, 21.4; wait 24.8 -> 14.8 ms.
+
+Left in Halo 2: the change from the 384x640 map to the glow surfaces, which are
+drawn, not cleared (1 download, 2 uploads a frame).
+
+All on against all off: Halo CE 5, 1, 8, Halo 2 2, 4, 6, KOTOR 1, 2, Jade Empire:
+same speed (57.8-59.7 in Jade, both ways), same pictures. Halo 2 slot 8:
+29.8 against 29.6. JSRF and THPS2x: opening videos only. No crash.
+
+| MGS2, all on / all off (DO on in both) | slot 2 | slot 1 |
+|---|---|---|
+| 2x | 51.8 / 40.3 fps | 30.0 / 29.9 |
+| 3x | 38.6 / 35.2 | 27.6 / 26.9 |
+
+Switches: `debug.xemu.queue_uploads`, `skip_cleared` (every 10 s),
+`tb_drop` (at a launch or a BENCHMARK); 0 is off.
+
+**Next for MGS2:** at 3x the GPU, ~18 ms a frame (70% busy); at 2x the vCPU
+(16.3 ms) and NV2A thread (12 ms), whose top cost is `tlb_reset_dirty` (12%),
+a scan of the whole TLB for each dirty page range (section 7).

@@ -502,6 +502,15 @@ void x86_refresh_fpu_mode(void)
     }
 
     {
+        extern int g_xemu_tb_drop;
+        char dv[PROP_VALUE_MAX] = { 0 };
+
+        /* On unless disabled; see tb-maint.c. */
+        g_xemu_tb_drop = !(__system_property_get("debug.xemu.tb_drop", dv) > 0
+                           && dv[0] == '0');
+    }
+
+    {
         extern int g_xemu_smc_self;
         char sv[PROP_VALUE_MAX] = { 0 };
 

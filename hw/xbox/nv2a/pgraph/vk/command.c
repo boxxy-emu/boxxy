@@ -45,10 +45,11 @@ static void destroy_command_pool(PGRAPHState *pg)
 /* The buffers for the batch's submit number n. */
 void pgraph_vk_use_command_buffers(PGRAPHVkState *r, int n)
 {
-    assert(!r->in_aux_command_buffer);
+    assert(!r->in_aux_command_buffer && !r->in_upload_command_buffer);
     r->batch_submit = n;
-    r->command_buffer = r->command_buffers[2 * n];
-    r->aux_command_buffer = r->command_buffers[2 * n + 1];
+    r->command_buffer = r->command_buffers[3 * n];
+    r->aux_command_buffer = r->command_buffers[3 * n + 1];
+    r->upload_command_buffer = r->command_buffers[3 * n + 2];
 }
 
 static void create_command_buffers(PGRAPHState *pg)
@@ -109,9 +110,30 @@ void pgraph_vk_end_single_time_commands(PGRAPHState *pg, VkCommandBuffer cmd)
     };
     VK_CHECK(vkQueueSubmit(r->queue, 1, &submit_info, VK_NULL_HANDLE));
     nv2a_profile_inc_counter(NV2A_PROF_QUEUE_SUBMIT_AUX);
+    int64_t start = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
     VK_CHECK(vkQueueWaitIdle(r->queue));
+    g_nv2a_stats.frame_working.idle_us +=
+        (int)(qemu_clock_get_us(QEMU_CLOCK_REALTIME) - start);
 
     r->in_aux_command_buffer = false;
+}
+
+/* For uploads the draws recorded next will read.  They are submitted with the
+ * current command buffer, to run before it, and are not waited for. */
+VkCommandBuffer pgraph_vk_begin_upload_commands(PGRAPHState *pg)
+{
+    PGRAPHVkState *r = pg->vk_renderer_state;
+
+    pgraph_vk_ensure_command_buffer(pg);
+    if (!r->in_upload_command_buffer) {
+        VkCommandBufferBeginInfo begin_info = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+        };
+        VK_CHECK(vkBeginCommandBuffer(r->upload_command_buffer, &begin_info));
+        r->in_upload_command_buffer = true;
+    }
+    return r->upload_command_buffer;
 }
 
 void pgraph_vk_init_command_buffers(PGRAPHState *pg)

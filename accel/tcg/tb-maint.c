@@ -47,6 +47,8 @@
 int g_xbox_tb_overlap_test = 1;      /* debug.xemu.tb_overlap=0 disables */
 unsigned long long xemu_tb_skipped_inval;
 unsigned long long xemu_tb_skipped_store;    /* ...without looking at any TB */
+int g_xemu_tb_drop = 1;              /* debug.xemu.tb_drop=0 disables */
+unsigned long long xemu_tb_page_drops;       /* drop_page_with_data() */
 
 /*
  * A store that invalidates the running TB normally abandons it and re-runs the
@@ -220,6 +222,7 @@ struct PageDesc {
      * with code return at once (tb_invalidate_phys_range_fast()).
      */
     uint64_t code_mask;
+    unsigned skipped_stores;    /* stores that missed code_mask, see below */
 };
 
 /* Bits for bytes [first, last] of a page. */
@@ -1468,6 +1471,40 @@ void tb_invalidate_phys_range(CPUState *cpu, tb_page_addr_t start,
 }
 
 /*
+ * Even a store that misses the page's code leaves generated code, ~0.1 us each.
+ * MGS2 makes 51,000 a frame to one page, for the sake of a single block that
+ * hardly runs (FINDINGS DP).  Once the stores have cost about what translating
+ * the page's blocks again would, drop those: stores then run at full speed
+ * until something on the page is executed.
+ */
+#define STORES_PER_TB 1024
+
+static __attribute__((noinline, cold)) void
+drop_page_with_data(CPUState *cpu, PageDesc *p, ram_addr_t start, uintptr_t ra)
+{
+    ram_addr_t first = start & TARGET_PAGE_MASK;
+    ram_addr_t last = start | ~TARGET_PAGE_MASK;
+    struct page_collection *pages = page_collection_lock(first, last);
+    TranslationBlock *tb;
+    PageForEachNext n;
+    TranslationBlock *current = ra ? tcg_tb_lookup(ra) : NULL;
+    bool in_use = false;
+    unsigned tbs = 0;
+
+    PAGE_FOR_EACH_TB(first, last, p, tb, n) {
+        tbs++;
+        in_use |= tb == current;
+    }
+    /* Not under the running block: see g_xemu_smc_self. */
+    if (!in_use && p->skipped_stores / STORES_PER_TB >= tbs) {
+        p->skipped_stores = 0;
+        xemu_tb_page_drops++;
+        tb_invalidate_phys_page_range__locked(cpu, pages, p, first, last, ra);
+    }
+    page_collection_unlock(pages);
+}
+
+/*
  * len must be <= 8 and start must be a multiple of len.
  * Called via softmmu_template.h when code areas are written to with
  * iothread mutex not held.
@@ -1489,6 +1526,9 @@ void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t start,
             !(code & page_code_mask(start & ~TARGET_PAGE_MASK,
                                     last & ~TARGET_PAGE_MASK))) {
             xemu_tb_skipped_store++;
+            if (++p->skipped_stores % STORES_PER_TB == 0 && g_xemu_tb_drop) {
+                drop_page_with_data(cpu, p, start, ra);
+            }
             return;
         }
 

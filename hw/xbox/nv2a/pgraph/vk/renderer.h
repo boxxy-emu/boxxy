@@ -97,6 +97,7 @@ enum Buffer {
     BUFFER_VERTEX_INLINE_STAGING,
     BUFFER_UNIFORM,
     BUFFER_UNIFORM_STAGING,
+    BUFFER_TEXTURE_STAGING,
     BUFFER_COUNT
 };
 
@@ -151,6 +152,7 @@ typedef struct SurfaceBinding {
     bool initialized;
     bool color_rendered;    /* a colour draw or clear has landed since the
                              * surface was created from guest memory */
+    uint32_t busy_submit;   /* dropped with this batch still using it, or 0 */
 } SurfaceBinding;
 
 typedef struct ShaderModuleInfo {
@@ -413,9 +415,9 @@ typedef struct PGRAPHVkState {
 
     VkQueue queue;
     VkCommandPool command_pool;
-    /* One pair (main, aux) and semaphore for each submit of a batch: see
+    /* One set (main, aux, upload) and semaphore for each submit of a batch: see
      * submit_early() in draw.c. */
-    VkCommandBuffer command_buffers[2 * MAX_BATCH_SUBMITS];
+    VkCommandBuffer command_buffers[3 * MAX_BATCH_SUBMITS];
     VkSemaphore command_buffer_semaphores[MAX_BATCH_SUBMITS];
     int batch_submit;
     int draws_since_submit;
@@ -428,6 +430,9 @@ typedef struct PGRAPHVkState {
 
     VkCommandBuffer aux_command_buffer;
     bool in_aux_command_buffer;
+    VkCommandBuffer upload_command_buffer; /* runs before command_buffer */
+    bool in_upload_command_buffer;
+    bool queue_uploads;                    /* in this batch */
 
     VkFramebuffer framebuffers[200];
     int framebuffer_index;
@@ -591,6 +596,7 @@ VkDeviceSize pgraph_vk_append_to_buffer(PGRAPHState *pg, int index, void **data,
 void pgraph_vk_init_command_buffers(PGRAPHState *pg);
 void pgraph_vk_finalize_command_buffers(PGRAPHState *pg);
 void pgraph_vk_use_command_buffers(PGRAPHVkState *r, int n);
+VkCommandBuffer pgraph_vk_begin_upload_commands(PGRAPHState *pg);
 VkCommandBuffer pgraph_vk_begin_single_time_commands(PGRAPHState *pg);
 void pgraph_vk_end_single_time_commands(PGRAPHState *pg, VkCommandBuffer cmd);
 

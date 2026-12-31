@@ -659,19 +659,11 @@ static void unbind_surface(NV2AState *d, bool color)
     }
 }
 
-static void invalidate_surface(NV2AState *d, SurfaceBinding *surface)
+static void drop_surface(NV2AState *d, SurfaceBinding *surface)
 {
     PGRAPHVkState *r = d->pgraph.vk_renderer_state;
 
     trace_nv2a_pgraph_surface_invalidated(surface->vram_addr);
-
-    // FIXME: We may be reading from the surface in the current command buffer!
-    // Add a detection to handle it. For now, finish to be safe.
-    pgraph_vk_finish(&d->pgraph, VK_FINISH_REASON_SURFACE_DOWN);
-
-    assert((!r->in_command_buffer ||
-            surface->draw_time < r->command_buffer_start_time) &&
-           "Surface evicted while in use!");
 
     if (surface == r->color_binding) {
         assert(d->pgraph.surface_color.buffer_dirty);
@@ -686,6 +678,83 @@ static void invalidate_surface(NV2AState *d, SurfaceBinding *surface)
 
     QTAILQ_REMOVE(&r->surfaces, surface, entry);
     QTAILQ_INSERT_HEAD(&r->invalid_surfaces, surface, entry);
+}
+
+static void invalidate_surface(NV2AState *d, SurfaceBinding *surface)
+{
+    // FIXME: We may be reading from the surface in the current command buffer!
+    // Add a detection to handle it. For now, finish to be safe.
+    pgraph_vk_finish(&d->pgraph, VK_FINISH_REASON_SURFACE_DOWN);
+    surface->busy_submit = 0;
+    drop_surface(d, surface);
+}
+
+/* debug.xemu.skip_cleared=0 turns this off (vk/texture.c reads it). */
+int g_vk_skip_cleared = 1;
+uint64_t g_vk_skipped_downloads, g_vk_skipped_uploads;
+
+/* Is a clear under way that gives every byte of the surface a new value? */
+static bool clear_replaces(PGRAPHState *pg, const SurfaceBinding *surface)
+{
+    PGRAPHVkState *r = pg->vk_renderer_state;
+
+    if (!g_vk_skip_cleared || !pg->clearing || surface->swizzle ||
+        !surface->width || !surface->height ||
+        surface->pitch != surface->width * surface->fmt.bytes_per_pixel) {
+        return false;
+    }
+
+    uint32_t need = NV097_CLEAR_SURFACE_COLOR;
+    if (!surface->color) {
+        need = NV097_CLEAR_SURFACE_Z;
+        if (surface->host_fmt.aspect & VK_IMAGE_ASPECT_STENCIL_BIT) {
+            need |= NV097_CLEAR_SURFACE_STENCIL;
+        }
+    }
+    if ((r->clear_parameter & need) != need) {
+        return false;
+    }
+
+    uint32_t x = pgraph_reg_r(pg, NV_PGRAPH_CLEARRECTX);
+    uint32_t y = pgraph_reg_r(pg, NV_PGRAPH_CLEARRECTY);
+    return GET_MASK(x, NV_PGRAPH_CLEARRECTX_XMIN) == 0 &&
+           GET_MASK(y, NV_PGRAPH_CLEARRECTY_YMIN) == 0 &&
+           GET_MASK(x, NV_PGRAPH_CLEARRECTX_XMAX) + 1 >= surface->width &&
+           GET_MASK(y, NV_PGRAPH_CLEARRECTY_YMAX) + 1 >= surface->height;
+}
+
+/*
+ * Makes way for a new surface in the same memory.
+ *
+ * Writing the old one back to guest memory waits for the GPU.  Halo 2 puts two
+ * shadow maps and two glow images in one place every frame, and clears each
+ * shadow map first: what would be written back is lost at once.  At least 90%
+ * has to be: the second map ends 6% short of the first, and what is left of
+ * that is no image any more.
+ */
+static void replace_surface(NV2AState *d, SurfaceBinding *old,
+                            const SurfaceBinding *new)
+{
+    PGRAPHState *pg = &d->pgraph;
+    PGRAPHVkState *r = pg->vk_renderer_state;
+
+    if (old->draw_dirty && !old->download_pending &&
+        old->vram_addr >= new->vram_addr && clear_replaces(pg, new)) {
+        hwaddr end = MIN(old->vram_addr + old->size,
+                         new->vram_addr + new->size);
+        if (end > old->vram_addr &&
+            (end - old->vram_addr) * 10 >= old->size * 9) {
+            g_vk_skipped_downloads++;
+            /* Queued draws may use its image, which only another surface may
+             * now take over, in queue order: see prune_invalid_surfaces(). */
+            old->busy_submit = r->in_command_buffer ? r->submit_count + 1 : 0;
+            old->draw_dirty = false;
+            drop_surface(d, old);
+            return;
+        }
+    }
+    pgraph_vk_surface_download_if_dirty(d, old);
+    invalidate_surface(d, old);
 }
 
 static bool check_surfaces_overlap(const SurfaceBinding *surface,
@@ -706,8 +775,7 @@ static void invalidate_overlapping_surfaces(NV2AState *d,
             trace_nv2a_pgraph_surface_evict_overlapping(
                 other_surface->vram_addr, other_surface->width,
                 other_surface->height, other_surface->pitch);
-            pgraph_vk_surface_download_if_dirty(d, other_surface);
-            invalidate_surface(d, other_surface);
+            replace_surface(d, other_surface, surface);
         }
     }
 }
@@ -925,7 +993,9 @@ static void prune_invalid_surfaces(PGRAPHVkState *r, int keep)
     SurfaceBinding *surface, *next;
     QTAILQ_FOREACH_SAFE(surface, &r->invalid_surfaces, entry, next) {
         num_surfaces += 1;
-        if (num_surfaces > keep) {
+        bool busy = r->in_command_buffer &&
+                    surface->busy_submit == r->submit_count + 1;
+        if (num_surfaces > keep && !busy) {
             QTAILQ_REMOVE(&r->invalid_surfaces, surface, entry);
             destroy_surface_image(r, surface);
             g_free(surface);
@@ -1544,8 +1614,7 @@ static void update_surface_part(NV2AState *d, bool upload, bool color)
                 trace_nv2a_pgraph_surface_evict_reason(
                     "incompatible", surface->vram_addr);
                 compare_surfaces(surface, &target);
-                pgraph_vk_surface_download_if_dirty(d, surface);
-                invalidate_surface(d, surface);
+                replace_surface(d, surface, &target);
             }
         }
 
@@ -1589,6 +1658,12 @@ static void update_surface_part(NV2AState *d, bool upload, bool color)
                  surface->swizzle ? "sz" : "ln", surface->shape.anti_aliasing,
                  surface->shape.clip_x, surface->shape.clip_width,
                  surface->shape.clip_y, surface->shape.clip_height, surface->pitch);
+
+        if (surface->upload_pending && clear_replaces(pg, surface)) {
+            g_vk_skipped_uploads++;
+            surface->upload_pending = false;
+            surface->initialized = true;
+        }
 
         bind_surface(r, surface);
         pg_surface->buffer_dirty = false;
@@ -1780,6 +1855,7 @@ void pgraph_vk_surface_flush(NV2AState *d)
         pgraph_vk_surface_download_if_dirty(d, s);
         invalidate_surface(d, s);
     }
+    pgraph_vk_finish(pg, VK_FINISH_REASON_FLUSH); /* none busy: all go */
     prune_invalid_surfaces(r, 0);
 
     pgraph_vk_reload_surface_scale_factor(pg);

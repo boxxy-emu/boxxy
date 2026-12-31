@@ -1991,12 +1991,20 @@ static void submit_recorded(PGRAPHState *pg, VkFence fence)
     VK_CHECK(vkEndCommandBuffer(r->aux_command_buffer));
     r->in_aux_command_buffer = false;
 
+    VkCommandBuffer before[] = { r->aux_command_buffer,
+                                 r->upload_command_buffer };
+    int num_before = r->in_upload_command_buffer ? 2 : 1;
+    if (r->in_upload_command_buffer) {
+        VK_CHECK(vkEndCommandBuffer(r->upload_command_buffer));
+        r->in_upload_command_buffer = false;
+    }
+
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkSubmitInfo submit_infos[] = {
         {
             .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-            .commandBufferCount = 1,
-            .pCommandBuffers = &r->aux_command_buffer,
+            .commandBufferCount = num_before,
+            .pCommandBuffers = before,
             .signalSemaphoreCount = 1,
             .pSignalSemaphores = semaphore,
         },
@@ -2017,6 +2025,8 @@ static void submit_recorded(PGRAPHState *pg, VkFence fence)
 }
 
 extern int g_vk_early_submit;
+/* debug.xemu.queue_uploads (vk/texture.c reads it): see begin_upload(). */
+int g_vk_queue_uploads = 1;
 
 void pgraph_vk_finish(PGRAPHState *pg, FinishReason finish_reason)
 {
@@ -2058,7 +2068,8 @@ void pgraph_vk_finish(PGRAPHState *pg, FinishReason finish_reason)
         pgraph_vk_use_command_buffers(r, 0);
         const int staging[] = { BUFFER_INDEX_STAGING,
                                 BUFFER_VERTEX_INLINE_STAGING,
-                                BUFFER_UNIFORM_STAGING };
+                                BUFFER_UNIFORM_STAGING,
+                                BUFFER_TEXTURE_STAGING };
         for (int i = 0; i < ARRAY_SIZE(staging); i++) {
             r->storage_buffers[staging[i]].buffer_offset = 0;
             r->storage_buffers[staging[i]].synced_offset = 0;
@@ -2068,6 +2079,7 @@ void pgraph_vk_finish(PGRAPHState *pg, FinishReason finish_reason)
         r->max_descriptor_sets = g_vk_early_submit ?
                                      ARRAY_SIZE(r->descriptor_sets) :
                                      OLD_MAX_DESCRIPTOR_SETS;
+        r->queue_uploads = g_vk_queue_uploads;
         r->descriptor_set_index = 0;
         r->in_command_buffer = false;
         destroy_framebuffers(pg);
@@ -2728,6 +2740,7 @@ void pgraph_vk_clear_surface(NV2AState *d, uint32_t parameter)
         (parameter & (NV097_CLEAR_SURFACE_Z | NV097_CLEAR_SURFACE_STENCIL));
 
     pg->clearing = true;
+    r->clear_parameter = parameter;
 
     // FIXME: If doing a full surface clear, mark the surface for full clear
     // and we can just do the clear as part of the surface load.
@@ -2739,8 +2752,6 @@ void pgraph_vk_clear_surface(NV2AState *d, uint32_t parameter)
         pg->clearing = false;
         return;
     }
-
-    r->clear_parameter = parameter;
 
     uint32_t clearrectx = pgraph_reg_r(pg, NV_PGRAPH_CLEARRECTX);
     uint32_t clearrecty = pgraph_reg_r(pg, NV_PGRAPH_CLEARRECTY);

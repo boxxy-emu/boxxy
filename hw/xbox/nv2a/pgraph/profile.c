@@ -81,10 +81,10 @@ void nv2a_profile_dump_history(int frames)
                   NV2A_PROF_NUM_FRAMES;
         typeof(g_nv2a_stats.frame_history[0]) *f = &g_nv2a_stats.frame_history[idx];
         const int *c = f->counters;
-        fprintf(stderr, "nvf: t %lld.%06lld mspf %d cpu %d fence %d | fin vb %d sc %d sd %d nbs %d fbd %d pres %d flip %d fl %d st %d | "
+        fprintf(stderr, "nvf: t %lld.%06lld mspf %d cpu %d fence %d idle %d | fin vb %d sc %d sd %d nbs %d fbd %d pres %d flip %d fl %d st %d | "
                 "submit %d draws %d tex %d surfdown %d surfup %d s2t %d s2tfb %d pgen %d sgen %d clr %d\n",
                 (long long)(f->t_us / 1000000), (long long)(f->t_us % 1000000),
-                f->mspf, f->cpu_us, f->fence_us,
+                f->mspf, f->cpu_us, f->fence_us, f->idle_us,
                 c[NV2A_PROF_FINISH_VERTEX_BUFFER_DIRTY], c[NV2A_PROF_FINISH_SURFACE_CREATE],
                 c[NV2A_PROF_FINISH_SURFACE_DOWN], c[NV2A_PROF_FINISH_NEED_BUFFER_SPACE],
                 c[NV2A_PROF_FINISH_FRAMEBUFFER_DIRTY], c[NV2A_PROF_FINISH_PRESENTING],
