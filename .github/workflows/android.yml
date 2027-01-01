@@ -51,7 +51,7 @@ jobs:
             set -- "$BEFORE..$HEAD_SHA"
           else
             # A new branch or tag, a force-push, or a manual run.
-            set -- "$HEAD_SHA" --not origin/main
+            set -- "$HEAD_SHA" ^origin/main   # (a second --not below would undo a first)
           fi
           echo "Checking $(git rev-list --count "$@" --not FETCH_HEAD) new commit(s)."
           bash .githooks/repo-checks.sh range "$@" --not FETCH_HEAD
