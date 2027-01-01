@@ -489,8 +489,9 @@ void x86_refresh_fpu_mode(void)
     {
         extern int g_xbox_tb_overlap_test;
         char tv[PROP_VALUE_MAX] = { 0 };
-        int want = (__system_property_get("debug.xemu.tb_overlap", tv) > 0 &&
-                    (tv[0] == '1' || tv[0] == 'y' || tv[0] == 't'));
+        /* On unless disabled; see tb-maint.c. */
+        int want = !(__system_property_get("debug.xemu.tb_overlap", tv) > 0 &&
+                     (tv[0] == '0' || tv[0] == 'n' || tv[0] == 'f'));
 
         if (want != g_xbox_tb_overlap_test) {
             g_xbox_tb_overlap_test = want;
@@ -498,6 +499,15 @@ void x86_refresh_fpu_mode(void)
                 queue_tb_flush(first_cpu);
             }
         }
+    }
+
+    {
+        extern int g_xemu_tb_drop;
+        char dv[PROP_VALUE_MAX] = { 0 };
+
+        /* On unless disabled; see tb-maint.c. */
+        g_xemu_tb_drop = !(__system_property_get("debug.xemu.tb_drop", dv) > 0
+                           && dv[0] == '0');
     }
 
     {

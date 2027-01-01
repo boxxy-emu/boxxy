@@ -6558,3 +6558,325 @@ vCPU 333 / 317 / 330, 30 fps in all. The vCPU difference has the opposite sign i
 an earlier off / on / off set (3930 / 3800 / 3990 ms in 12 s), so it is noise.
 That earlier set, from `/proc/.../stat`, showed the NV2A thread at 1290 / 710 /
 1270 ms, a saving that was not there: use schedstat, not utime+stime, for it.
+
+## DK. MGS2 AT 15-23 FPS: WAITING FOR THE GPU AT EVERY VERTEX REWRITE (2026-12-28)
+
+User captures at 3x: MGS2 slots 1 (tanker cutscene) and 2 (deck, in play),
+KOTOR slots 1 and 2, Halo 2 slot 8.
+
+**MGS2 is not short of vCPU, though it looks it.** The vCPU thread is busy, but
+72% / 57% of its samples (slots 1 / 2) are one three-instruction loop,
+`4e04c0: mov eax,[63ffb8]; test eax,eax; je 4e04c0`: the game waits for a
+callback it queued in the push buffer, so for the NV2A to reach that point.
+The NV2A thread is idle most of the time too. `nvf` per frame, slot 1: cpu
+14-16 ms, **fence 33-41 ms, 28-37 finishes with reason `vb`** (slot 2: 13-14,
+24-28, 18-22). The GPU was 40-46% busy.
+
+`vb` is `pgraph_vk_update_vertex_ram_buffer()`: vertex data was rewritten while
+queued draws still had to read the old, so everything was submitted and waited
+for. MGS2 rewrites small vertex areas all through a frame.
+
+**Fix:** the new data goes to a 16 MB area after guest memory in the same
+buffer, and that draw's bindings are shifted to it; the queued draws keep the
+old copy. At the next submit the redirected pages are marked stale and copied
+in place when next used. `resolve_vertex_ram_range()` in vk/draw.c;
+`debug.xemu.vtx_shadow=0` is the old way (read every 10 s); `vk-vtxshadow:`
+counts redirects.
+
+A/B in one process, 100-frame benchmarks, order 1 0 1 0 (slot 2), 1 0 (slot 1):
+
+| scene, 3x | old | new |
+|---|---|---|
+| MGS2 slot 2 | 21.7, 22.0 fps | 27.0, 26.4 |
+| MGS2 slot 1 | 14.6 | 19.8 |
+| Halo 2 slot 6 | 30.0 (2.0 vb/frame) | 30.0 (0) |
+| Halo CE slot 5 | 26.1 (4.8 vb/frame) | 28.0 (0), one run each |
+
+`vb` finishes 0 in every "new" run. Same picture in all four scenes. No
+other games checked yet.
+
+**What is left in MGS2:** cpu 14 ms, then fence 29 ms (slot 1): the GPU only
+starts once the whole frame is recorded, so the two add up. This is the case CG
+said would justify frames in flight (cpu + fence over 30 ms). At 1x the OLD
+code ran slot 2 at 29.9 fps and slot 1 at 19.7.
+
+**KOTOR is a different problem: vCPU.** Same speed at 1x and 3x (~25 fps slot 1).
+~450 writes a frame hit a page that holds translated code (0x4406000), 2,800
+blocks retranslated a frame in slow frames. `tlb_reset_dirty` 10.3% of the
+vCPU, `do_tb_phys_invalidate` 4.9%, `flush_idcache_range` 3.2%, code lookup
+~9%. No hot loop. Not investigated further.
+
+**Halo 2 slot 8: vCPU too**, 22-30 fps for the few seconds the player lives.
+Flat profile; TB lookup ~10% (`qht_lookup_custom` 5.3%), SSE float helpers ~7%.
+
+## DL. KOTOR: DATA BESIDE CODE -- THE OVERLAP TEST BACK ON, vCPU −25% (2026-12-28)
+
+KOTOR keeps data it writes all the time on pages that also hold its code
+(0x4405000, 0x4406000). xemu drops QEMU's test of whether a store really hits a
+block (703566ce33, no reason given), so each store threw away every block on the
+page: ~450 wipes and ~2,800 retranslated blocks in a slow frame.
+
+P tried `debug.xemu.tb_overlap=1` in Halo and saw nothing, rightly: Halo hardly
+does this. In KOTOR it is worth 17% alone. It is now **on by default** (0 turns
+it off), with one addition. With the blocks kept, the page stays trapped, ~6,300
+stores a frame, each taking page locks and walking the block list for nothing.
+`PageDesc.code_mask` has a bit for each 64 bytes that blocks cover, and a store
+that touches none returns at once.
+
+Slot 1, 100-frame benchmarks alternating in one process, ms of vCPU per frame:
+
+| | old | new |
+|---|---|---|
+| overlap test only | 37.2, 38.6 | 31.5, 31.4 |
+| with the code mask | 39.4, 39.2 | 29.5, 29.5 |
+
+Steady state, a launch for each setting, 6 s from 4 s after the load:
+
+| | old | new |
+|---|---|---|
+| slot 1 | 25.2-25.8 fps, 31 slow frames | 29.6-29.9, 0 |
+| slot 2 | 33.9-35.5 | 40.8-43.3 |
+
+No crash or wrong picture in Halo CE (slots 5, 1), Halo 2 (6, 7), MGS2 (2), Jade
+Empire, JSRF, THPS2x, a few seconds each; longer play still to do.
+
+**Trap:** `debug.xemu.tb_overlap` is read at launch and when a BENCHMARK starts,
+not at a state load. An A/B by loading states compared old with old and showed
+"no difference".
+
+## DM. HALO 2'S SHARP HUD: THE GAME'S OWN IMAGES, SHARPENED AS THEY LOAD (2026-12-28)
+
+Halo 2 has some 300 HUD images, too many to redraw as DJ did for Halo CE. The mod
+lists their sizes and hashes, and `texture-replace.c` enlarges each four times
+with steepened edges when it is uploaded. Only the shield bar is redrawn.
+
+- **The bright rims round used ammo** at 2x and up: a meter's blue channel holds
+  the order the rounds go out in, 0 outside them, and filtering blurs it past the
+  threshold at each edge. `marks` carries a round's value past its edges.
+- **Letters**: the game keeps those it has needed in one 256x256 linear A4R4G4B4
+  texture and adds to it, so it is matched by size and format ("any"), and only
+  the 32x32 tiles that changed are redone. It covers digits, messages, menus and
+  button pictures.
+- Linear textures are read by texel coordinates: the shader's `texScale` must be
+  the replacement's scale (`TextureBinding.coord_scale`).
+
+Cost on the Thor, on the NV2A thread, once per image: 0.5-4 ms for the usual ones;
+the letters 60 ms the first time, 22 ms after loading a state, 2-11 ms for new
+letters. Restructuring the loop for the vectoriser was 3x faster on the Mac, with
+identical output. Steady state, 100-frame BENCHMARK, slots 6 and 7, two runs each,
+separate launches: 32.7-33.0 ms with it, 32.7-32.8 without; both 30 fps. The largest
+scope images (271x174) have not been timed or seen in play.
+
+## DN. MGS2 BY RESOLUTION: HALF PIXELS, AND THREE WAITS A FRAME FOR WANT OF DESCRIPTOR SETS (2026-12-29)
+
+100+ frame benchmarks, one launch per scale (`debug.xemu.surface_scale` is read
+at launch), order 1 2 3 then 3 2 1; both rounds shown. Build `4306ad9e4e`.
+
+| | fps | record (cpu) | fence | GPU busy |
+|---|---|---|---|---|
+| slot 1, 1x | 29.4, 29.5 | 13.0 ms | 10.9 ms | 31% |
+| slot 1, 2x | 25.5, 27.3 | 12.8 | 18.8 | 41% |
+| slot 1, 3x | 19.9, 20.0 | 13.0 | 28.8 | 50% |
+| slot 2, 1x | 42.0, 41.1 | 12.4 | 9.4 | 35% |
+| slot 2, 2x | 33.4, 33.4 | 11.8 | 16.4 | 52% |
+| slot 2, 3x | 27.5, 27.4 | 11.7 | 22.8 | 61% |
+
+- **Not a clock problem.** The GPU sat at 615 MHz (of 680) in every run.
+- Fence time fits ~8 ms fixed + ~2.3 ms per scale squared (slot 1): at 3x about
+  20 ms is per-pixel work.
+- **Slot 1 draws ~2,050 times a frame; there are 1,024 descriptor sets.** So
+  `pgraph_vk_update_descriptor_sets()` runs out twice a frame (`nbs` 2) and calls
+  `pgraph_vk_finish`, which submits **and waits**. Slot 2 (~1,780 draws): once.
+  The NV2A thread stands still while the GPU draws each part.
+
+**Next:** at that point submit without waiting and go on with a second set of
+descriptors, command buffer, uniform and staging space, splitting more often
+than every 1,024 draws. The most it can save is the recording time after the
+first submit: up to ~9-11 ms of slot 1's 50 (estimate ~25 fps), slot 2 past 30.
+Full frames in flight would be needed for slot 1 at 30.
+
+Not measured: what the 13 surface-to-texture copies a frame cost in slot 1 (5 in
+slot 2). They copy whole surfaces at the scale, and each ends a render pass.
+
+## DO. EARLY SUBMITS: MGS2 AT 3x +35-41% (2026-12-29)
+
+`submit_early()` (`vk/draw.c`) hands what is recorded to the GPU and goes on
+recording, without waiting. A batch is now up to 16 submits; everything the GPU
+may read (descriptor sets, uniform/index/inline staging, framebuffers, queries,
+vertex shadow) only grows over it, and is freed by the `pgraph_vk_finish()` that
+ends it. `in_command_buffer`, `submit_count` and `command_buffer_start_time`
+describe the batch, so the eviction and "needs a finish" checks are unchanged.
+Each submit copies only the staging data added since the last.
+Limits raised: descriptor sets 1,024 -> 4,096, framebuffers 50 -> 200, uniforms
+8 -> 16 MB.
+
+It submits at the first draw outside a render pass after 256 draws, or inside
+one after 768 (that splits the pass, an extra tile store and load).
+
+3x, one process, toggled, order on off on off, 100-frame benchmarks:
+
+| | off | on | fence off -> on |
+|---|---|---|---|
+| MGS2 slot 1 | 19.7, 19.8 fps | 27.6, 27.9 | 29.0 -> 11.2 ms |
+| MGS2 slot 2 | 27.2, 26.5 | 36.5, 36.2 | 22.8 -> 0.6 |
+
+- DN's estimate for slot 1 (~25) was low: DN counted only the recording after
+  the first forced finish; now the GPU starts after ~256 draws.
+- Slot 2's fence of 0.6 ms means the GPU is no longer waited for there.
+- No gain, no loss where the game is capped or draws little: Halo CE slots 5, 1,
+  Halo 2 slots 6, 7, KOTOR slots 1, 2, Jade Empire's title. Recording costs up to
+  ~1 ms more in Halo CE slot 5 (10.8 -> 11.7-12.3), inside a 30 fps cap.
+- Pictures on and off looked the same in those, and MGS2's slot 1 scene shot for
+  shot. No crash or assert with a submit every 16 draws (all 16 used per batch).
+- JSRF and THPS2x: only their opening videos were seen. No long play yet.
+
+`debug.xemu.early_submit` is the number of draws (256), 0 for the old way; read
+every 10 s, and logged as `vk-early-submit:` when it changes.
+
+**Next for slot 1:** 11 ms of waiting is left at the end of the frame; only whole
+frames in flight (C17) would remove it.
+
+## DP. THREE HIDDEN COSTS: TEXTURE UPLOAD WAITS, ONE CODE BLOCK ON A DATA PAGE, SURFACES WRITTEN BACK TO BE CLEARED (2026-12-30)
+
+User: MGS2 slot 2 is still unplayable after DO, Halo 2 still drops (new slot 7).
+
+**DO judged MGS2 against the wrong number.** It is a 60 fps game that advances
+one step per frame, so 36 fps is 60% speed.
+
+**1. Texture uploads waited for the whole GPU queue (`queue_uploads`).** Each
+upload was a submit of its own followed by `vkQueueWaitIdle`, which after DO also
+waits for every draw submitted early. `fence` did not count it; `idle` in the
+`nvf:` lines now does. MGS2 slot 2: 2 uploads, 12.4 ms a frame -> 0.7. The data
+now stays in a 32 MB staging buffer for the batch, and the copy goes in a command
+buffer that runs before the draws recorded since the last submit, the order it
+had. Alone, slot 2 at 3x: 36.3, 36.3 -> 38.9, 39.1 fps.
+
+**2. One block made 51,000 stores a frame slow (`tb_drop`).** MGS2's guest page
+0x590000 holds data written all the time and a single block, 0x59055c. DL's mask
+made such a store cheap, not free: ~0.1 us, 5 ms a frame. After 1,024 missed
+stores for each block on the page, its blocks are dropped (`drop_page_with_data`,
+tb-maint.c); the stores then run at full speed until something there is executed.
+Not done under a running block of the same page (x87 state, see
+`g_xemu_smc_self`). Slot 2 at 2x, order 1 0 1 0: vCPU 21.4 -> 16.3 ms,
+46.0, 44.5 -> 53.0, 52.6 fps; traps 51,300 -> 4,300. At 3x no gain: the GPU
+limits it. Halo 2 slot 7: 21,800 -> 2,800 traps. KOTOR: 6,200 -> 3,600, same speed.
+
+**3. Halo 2 wrote surfaces back that it was about to clear (`skip_cleared`).** It
+puts two 160x120 colour surfaces, a 512x512 and a 384x640 depth surface in the
+same memory (0x2b1b000) every frame. Each change of use downloaded the old surface
+(up to 10.5 ms, waiting for the GPU) and uploaded those bytes into the new one.
+Before both shadow maps the game clears the whole surface, so
+`replace_surface()` / `clear_replaces()` (vk/surface.c) skip both copies when a
+clear of every channel covers the new surface and at least 90% of the old one.
+**Not exact:** the 384x640 map ends 64 KB short of the 512x512 one; that tail
+keeps older bytes in guest memory. Slot 7 at 3x, order 1 0 1 0: 30.1, 30.0 fps
+against 21.6, 21.4; wait 24.8 -> 14.8 ms.
+
+Left in Halo 2: the change from the 384x640 map to the glow surfaces, which are
+drawn, not cleared (1 download, 2 uploads a frame).
+
+All on against all off: Halo CE 5, 1, 8, Halo 2 2, 4, 6, KOTOR 1, 2, Jade Empire:
+same speed (57.8-59.7 in Jade, both ways), same pictures. Halo 2 slot 8:
+29.8 against 29.6. JSRF and THPS2x: opening videos only. No crash.
+
+| MGS2, all on / all off (DO on in both) | slot 2 | slot 1 |
+|---|---|---|
+| 2x | 51.8 / 40.3 fps | 30.0 / 29.9 |
+| 3x | 38.6 / 35.2 | 27.6 / 26.9 |
+
+Switches: `debug.xemu.queue_uploads`, `skip_cleared` (every 10 s),
+`tb_drop` (at a launch or a BENCHMARK); 0 is off.
+
+**Next for MGS2:** at 3x the GPU, ~18 ms a frame (70% busy); at 2x the vCPU
+(16.3 ms) and NV2A thread (12 ms), whose top cost is `tlb_reset_dirty` (12%),
+a scan of the whole TLB for each dirty page range (section 7).
+
+## DQ. THE SAVE LIBRARY: 10-20 MS A LOAD, NOTHING WRITTEN UNLESS A SAVE CHANGED (2026-12-31)
+
+Loading a state reverts the whole disk, in-game saves of every game included
+(seen on the user's own disk: Halo 2's and KOTOR's were gone from it, still in
+older states). `xemu_savelib.c` copies the saves before a load and puts the
+newest back at the next normal start.
+
+**File dates do not say whether a save changed.** Over the disks of 37 states,
+Halo's `blam.sav` has 7 contents and Halo 2's `profile` 3, each with one date.
+So contents are hashed, all of them, twice a load.
+
+One process, on and off in turn, 6 loads each, 4 saves (33 MB, mostly empty):
+
+| load | off | on | read | stored |
+|---|---|---|---|---|
+| Halo CE slot 1 | 63 ms (54-73) | 84 (77-93) | 70.6 -> 72.3 MB | 484 -> 492 KB |
+| MGS2 resume | 56 (48-87) | 66 (64-76) | 58.2 -> 59.9 MB | 484 -> 492 KB |
+
+A normal start: 13-15 ms, nothing written; 67-162 ms when it puts three saves
+back (2.8 MB). Library on storage: 1 MB for 33 MB of saves. KOTOR pads each save
+with zeros: written out in full, the same restore was 29.7 MB and the library 33.
+With 604 saves: 91 ms to check, 1.05 s once to put 602 back. No work while
+playing, saving a state, or leaving.
+
+Restoring a save without the game's `TDATA` folder is not enough: KOTOR said
+"unable to load game options". With it, as on a disk that never lost anything;
+its save, gone from the disk, loaded and played.
+
+Desktop runs on disk images made from the states: a restore cut off at each of
+its writes leaves the old or the new save; damaged disks (over 2,000 random
+ones) no bad memory access. `debug.xemu.savelib=0` turns it off.
+
+## DR. UNDO LOAD: 80 MS A LOAD, NOTHING WHILE PLAYING (2026-12-31)
+
+A load from a menu first keeps the place it replaces: the machine state in
+memory (70 MB), the disk as a snapshot named `boxxy-undo`. Undoing is itself
+such a load, so it can be redone. Gone when the game closes, or when Android
+asks for memory back.
+
+Halo CE slots 5 and 8, one process, in turn, 10 loads each:
+
+| | load, median | stored |
+|---|---|---|
+| without | 107 ms (104-141) | 432 KB |
+| with | 191 ms (172-199) | 716-788 KB |
+
+The state takes 60-90 ms, the disk snapshot 25-50. An undo is 136-195 ms. Halo 2
+and KOTOR: 140-184 ms an undo, 247-262 for the first load of a slot.
+Memory after 9 undos in a row: level (1850 -> 1853 MB).
+
+Deleting the replaced snapshots stalls play (50 ms for one, 169 ms for 15), so
+that waits for a pause, leaving, or the next start.
+
+**In-game saves follow.** After an undo, the newest save of each game is the one
+that was newest when the load was made (`SAVELIB_AFTER_UNDO`); the undone one
+stays in the library as an older version.
+
+## DS. Companion map: the level's other sections, and the ways on (2026-12-31)
+
+Halo and Halo 2 load a level in sections (BSPs) and the map drew only the
+loaded one. It now also draws what is explored of the others, at half
+strength, from a copy of each section's shape kept on disk at first visit
+(75-445 KB each; about 2.3 MB for all 13 of Two Betrayals).
+
+Worst case, all 13 sections of Two Betrayals explored (164k faces and 107k
+edges around the loaded section), on the Thor:
+
+| | loaded section only | with all the others |
+|---|---|---|
+| GPU busy, turning slowly | 18.6% | 18.6% |
+| fps | 30.5 | 30.3 |
+| map thread at a section change | 2-40 ms | 0.3-0.5 s |
+
+The work at a section change is on the map's own thread; the old picture stays
+until it is done. Ground recalculation on a change of floor is about 88 ms in
+this worst case (16 before): not optimised.
+
+Sections mostly overlap by a few percent at doorways, but The Library's four
+share about 80% of their floor: exact duplicates, and rooms whose floor is
+over 60% shown already, are dropped (106,800 faces to 50,300 with all explored).
+
+Ways out: the scenario's section switches (Halo scnr+0x39C, volumes +0x360;
+Halo 2 +304, +264). A join has one trigger per direction, usually about 7 units
+apart (34 in Cairo Station), and the direction comes from the pair. About a
+dozen, mostly in Halo 2, are one-way and have no pair.
+Every way out of the loaded section whose near side is explored is marked, in
+the waypoints' orange; the one the player came in by in faint green. Having
+been where it leads does not hide it: both games backtrack. The way in is kept
+with each save state (`companion/<game>_entry/`), and unknown for older ones.

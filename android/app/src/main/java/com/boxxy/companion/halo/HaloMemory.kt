@@ -61,6 +61,8 @@ data class HaloSnapshot(
     val body: HaloBody? = null,
     /** The player's own state, null when there is no living player. */
     val vitals: HaloVitals? = null,
+    /** The moving parts of the level around the player. */
+    val movers: List<HaloMover> = emptyList(),
 )
 
 /**
@@ -89,6 +91,8 @@ data class HaloVitals(
     val plasmaNext: Boolean,
     /** Null with none in hand: driving, say. */
     val weapon: HaloWeapon?,
+    /** The one in the left hand, with two. */
+    val second: HaloWeapon? = null,
 )
 
 /** [name] by its tag ("banshee"); [health] 1 when undamaged. */
@@ -116,12 +120,48 @@ class HaloBody(val addr: Long, val vehicle: Boolean, val posAt: Int = 0x0C, val 
     val size get() = maxOf(posAt, fwdAt, upAt) + 12
 }
 
+/**
+ * Where the game swaps section [from] for [to] (numbers in the level's list):
+ * [past], the middle of the trigger box, where the player is once it has.  A
+ * join has one trigger for each way, a few steps apart: [at] is between the
+ * two (at the trigger itself if they are far apart), and [way] from the other to this; null if it has no other.
+ */
+class HaloJoin(val from: Int, val to: Int, val at: FloatArray, val past: FloatArray, val way: FloatArray?) {
+    companion object {
+        /** From the triggers' sections (two to each) and boxes: a corner, forward, up, and the
+         *  size along forward, left and up. */
+        fun of(ends: List<IntArray>, boxes: List<FloatArray>): List<HaloJoin> {
+            val mid = boxes.map { b ->
+                val f = b.copyOfRange(3, 6); val u = b.copyOfRange(6, 9)
+                val l = floatArrayOf(u[1]*f[2] - u[2]*f[1], u[2]*f[0] - u[0]*f[2], u[0]*f[1] - u[1]*f[0])
+                FloatArray(3) { b[it] + (f[it] * b[9] + l[it] * b[10] + u[it] * b[11]) / 2 }
+            }
+            fun far(a: FloatArray, b: FloatArray) = (0..2).sumOf { ((a[it] - b[it]) * (a[it] - b[it])).toDouble() }
+            return ends.indices.filter { i -> mid[i].all { it.isFinite() && it < 1e5f && it > -1e5f } }.map { i ->
+                val back = ends.indices.filter { ends[it][0] == ends[i][1] && ends[it][1] == ends[i][0] }
+                    .minByOrNull { far(mid[it], mid[i]) }?.takeIf { far(mid[it], mid[i]) < FAR * FAR }
+                if (back == null) HaloJoin(ends[i][0], ends[i][1], mid[i], mid[i], null)
+                else HaloJoin(ends[i][0], ends[i][1],
+                              if (far(mid[i], mid[back]) < NEAR * NEAR) FloatArray(3) { (mid[i][it] + mid[back][it]) / 2 } else mid[i], mid[i],
+                              FloatArray(3) { mid[i][it] - mid[back][it] })
+            }
+        }
+        /** World units: further apart, two triggers are not of the same join. */
+        private const val FAR = 40.0
+        /** And between two this close, the join is half way; else at the trigger itself. */
+        private const val NEAR = 15.0
+    }
+}
+
 /** A Halo game's state, read from guest RAM on the companion's thread. */
 internal interface HaloSource {
     /** Now; null with no level loaded. */
     fun tick(): HaloSnapshot?
     /** The section's geometry, built from what is in RAM; null if it does not parse. */
     fun load(ref: HaloSectionRef): HaloSection?
+    /** The level's sections, and where one leads into another. */
+    val sections: List<HaloSectionRef>
+    val joins: List<HaloJoin>
     /** The player profile in use, or null. */
     fun profile(): HaloProfile?
 }
@@ -138,7 +178,8 @@ internal class HaloLive : HaloSource {
     private var tagArray = 0L
     private var scnrData = 0L
     var map: String? = null; private set
-    var sections: List<HaloSectionRef> = emptyList(); private set
+    override var sections: List<HaloSectionRef> = emptyList(); private set
+    override var joins: List<HaloJoin> = emptyList(); private set
     private var obj = -1L
     private var objAt = 0L
     /** The player's object handle, to leave out of [markers]. */
@@ -174,9 +215,29 @@ internal class HaloLive : HaloSource {
                            u32(list, i * 32 + 8), list.getInt(i * 32 + 4),
                            phys(arr) + (tid and 0xFFFF) * 32)
         }
+        joins = joins(n)
         key = scnr to count; tagsAt = now
         if (!same) obj = -1L
         return true
+    }
+
+    /** The scenario's section switches (+0x39C, 8 bytes: trigger volume, from, to), and their
+     *  volumes (+0x360, 96 bytes: forward at 48, up, a corner, the size). */
+    private fun joins(sections: Int): List<HaloJoin> {
+        val s = GuestRam.read(scnrData + 0x39C, 8) ?: return emptyList()
+        val v = GuestRam.read(scnrData + 0x360, 8) ?: return emptyList()
+        val n = s.getInt(0); val volumes = v.getInt(0)
+        if (n !in 1..256 || volumes !in 1..4096) return emptyList()
+        val list = GuestRam.read(phys(u32(s, 4)), n * 8) ?: return emptyList()
+        val ends = ArrayList<IntArray>(); val boxes = ArrayList<FloatArray>()
+        for (i in 0 until n) {
+            val at = list.getShort(i * 8).toInt(); val from = list.getShort(i * 8 + 2).toInt(); val to = list.getShort(i * 8 + 4).toInt()
+            if (at !in 0 until volumes || from !in 0 until sections || to !in 0 until sections || from == to) continue
+            val b = GuestRam.read(phys(u32(v, 4)) + at * 96 + 48, 48) ?: continue
+            ends += intArrayOf(from, to)
+            boxes += FloatArray(12) { k -> b.getFloat(4 * (if (k < 3) k + 6 else if (k < 9) k - 3 else k)) }
+        }
+        return HaloJoin.of(ends, boxes)
     }
 
     /**
@@ -569,12 +630,88 @@ class HaloSection(
         return false
     }
 
+    /** The height of the floor of [faces] straight below [p], no more than [reach] down; null without one. */
+    internal fun floorOf(faces: IntArray, p: FloatArray, reach: Float): Float? {
+        var best: Float? = null
+        for (t in faces) {
+            if (triUp[t] <= 0) continue
+            val a = tri[3*t] * 3; val b = tri[3*t+1] * 3; val c = tri[3*t+2] * 3
+            val ax = verts[a] - p[0]; val ay = verts[a+1] - p[1]; val bx = verts[b] - p[0]; val by = verts[b+1] - p[1]
+            val cx = verts[c] - p[0]; val cy = verts[c+1] - p[1]
+            val u = bx*cy - by*cx; val v = cx*ay - cy*ax; val w = ax*by - ay*bx; val sum = u + v + w
+            if (sum == 0f || u * sum < 0 || v * sum < 0 || w * sum < 0) continue
+            val z = (u * verts[a+2] + v * verts[b+2] + w * verts[c+2]) / sum
+            if (z < p[2] + 0.5f && z > p[2] - reach && (best == null || z > best)) best = z
+        }
+        return best
+    }
+
     /** Natural ground anywhere: an outdoor level (coarser edges read better there). */
     val outdoor = triMat.any { it == NATURAL }
 
+    /** Edges and faces the map may ever draw, for [RevealStore.saveShape]. */
+    internal fun write(o: java.io.DataOutputStream) {
+        val all = drawable { true }
+        fun ints(a: IntArray, at: IntArray, per: Int, put: (Int) -> Unit) { for (i in at) for (k in 0 until per) put(a[i * per + k]) }
+        o.writeInt(all.edges.size); o.writeInt(all.faces.size); o.writeInt(roomSets.size)
+        for (x in verts) o.writeFloat(x)
+        for (s in roomSets) { o.writeShort(s.size); for (c in s) o.writeShort(c) }
+        ints(eidx, all.edges, 2, o::writeInt); ints(ecl, all.edges, 2, o::writeShort); ints(emat, all.edges, 2, o::writeByte)
+        ints(tri, all.faces, 3, o::writeInt); ints(triCl, all.faces, 1, o::writeShort)
+        ints(triMat, all.faces, 1, o::writeByte); ints(triUp, all.faces, 1, o::writeByte)
+    }
+
+    /**
+     * The edges and faces to draw, the Mac viewer's rebuild(): no ceilings (the
+     * cutaway), nothing that only borders the outside.  One shows once any
+     * room it borders is explored, [room]; natural ground, once its corners
+     * have been [seen].
+     */
+    internal fun drawable(seen: BooleanArray? = null, room: (Int) -> Boolean): Explored {
+        val minAngle = if (outdoor) 50 else 30
+        fun hidden(m: Int) = m == WATER || m == INVISIBLE
+        fun low(m: Int) = m == NATURAL || hidden(m)
+        fun roomOn(rs: Int) = anyRoom(rs) { !boundary[it] && room(it) }
+        fun out(rs: Int) = !anyRoom(rs) { !boundary[it] }
+        fun saw(i: Int) = seen == null || seen[i]
+        val edges = Ints(); val faces = Ints()
+        for (e in 0 until this.edges) {
+            if (eang[e] < minAngle || (eup[2*e] < CEILING && eup[2*e+1] < CEILING)) continue
+            val ma = emat[2*e]; val mb = emat[2*e+1]
+            if (hidden(ma) && hidden(mb)) continue
+            val a = ecl[2*e]; val b = ecl[2*e+1]
+            if (out(a) && out(b)) continue
+            if (if (low(ma) && low(mb)) saw(eidx[2*e]) && saw(eidx[2*e+1]) else roomOn(a) || roomOn(b)) edges.add(e)
+        }
+        for (t in 0 until tris) {
+            val c = triCl[t]; val m = triMat[t]
+            if (triUp[t] < CEILING || m >= WATER || out(c)) continue
+            if (if (m == NATURAL) saw(tri[3*t]) && saw(tri[3*t+1]) && saw(tri[3*t+2]) else roomOn(c)) faces.add(t)
+        }
+        return Explored(edges.toArray(), faces.toArray())
+    }
+
     companion object {
         private val NONE = IntArray(0)
+        private const val CEILING = -70          // face normal z x100
         const val NO_ROOMS = -1
+
+        /** What [write] wrote.  The edges were chosen by angle then; they all count as sharp now. */
+        internal fun read(i: java.io.DataInputStream, name: String, clusters: Int, verts: Int): HaloSection {
+            val ne = i.readInt(); val nt = i.readInt(); val ns = i.readInt()
+            if (ne !in 0..MANY || nt !in 0..MANY || ns !in 0..MANY || verts !in 0..MANY || clusters !in 0..MANY) throw java.io.IOException("not a shape")
+            val v = FloatArray(verts * 3) { i.readFloat() }
+            val sets = Array(ns) { IntArray(i.readUnsignedShort()) { i.readUnsignedShort() } }
+            val eidx = IntArray(ne * 2) { i.readInt() }
+            val ecl = IntArray(ne * 2) { i.readShort().toInt() }; val emat = IntArray(ne * 2) { i.readByte().toInt() }
+            val tri = IntArray(nt * 3) { i.readInt() }; val triCl = IntArray(nt) { i.readShort().toInt() }
+            val triMat = IntArray(nt) { i.readByte().toInt() }; val triUp = IntArray(nt) { i.readByte().toInt() }
+            if (eidx.any { it !in 0 until verts } || tri.any { it !in 0 until verts } ||
+                sets.any { s -> s.any { it >= clusters } }) throw java.io.IOException("not a shape")
+            return HaloSection(HaloSectionRef(-1, name, 0, 0, 0), v, eidx, IntArray(ne) { 180 }, IntArray(ne * 2), ecl, emat,
+                               tri, triUp, triCl, triMat, clusters, sets)
+        }
+        private const val MANY = 4_000_000
         const val OTHER = 0; const val NATURAL = 1; const val WATER = 2; const val INVISIBLE = 3; const val GLASS = 4
 
         // Halo's global material types (collision material +18).

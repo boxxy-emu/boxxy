@@ -680,6 +680,42 @@ static void tex_stats_maybe_log(void)
                                v[0] == '0');
         }
         {
+            extern int g_vk_vtx_shadow;  /* vk/draw.c resolve_vertex_ram_range() */
+            extern uint64_t g_vk_vtx_redirects, g_vk_vtx_redirect_bytes,
+                g_vk_vtx_shadow_full;
+            fprintf(stderr, "vk-vtxshadow: mode %d | redirects %" PRIu64
+                    " (%" PRIu64 " KB) full %" PRIu64 "\n", g_vk_vtx_shadow,
+                    g_vk_vtx_redirects, g_vk_vtx_redirect_bytes / 1024,
+                    g_vk_vtx_shadow_full);
+            g_vk_vtx_redirects = g_vk_vtx_redirect_bytes = 0;
+            g_vk_vtx_shadow = !(__system_property_get("debug.xemu.vtx_shadow", v) > 0 &&
+                                v[0] == '0');
+        }
+        {
+            extern int g_vk_skip_cleared;  /* vk/surface.c replace_surface() */
+            extern uint64_t g_vk_skipped_downloads, g_vk_skipped_uploads;
+            fprintf(stderr, "vk-skipcleared: mode %d | downloads %" PRIu64
+                    " uploads %" PRIu64 "\n", g_vk_skip_cleared,
+                    g_vk_skipped_downloads, g_vk_skipped_uploads);
+            g_vk_skipped_downloads = g_vk_skipped_uploads = 0;
+            g_vk_skip_cleared =
+                !(__system_property_get("debug.xemu.skip_cleared", v) > 0 &&
+                  v[0] == '0');
+        }
+        {
+            extern int g_vk_early_submit;  /* vk/draw.c submit_early() */
+            extern int g_vk_queue_uploads; /* begin_upload() */
+            g_vk_queue_uploads =
+                !(__system_property_get("debug.xemu.queue_uploads", v) > 0 &&
+                  v[0] == '0');
+            int n = __system_property_get("debug.xemu.early_submit", v) > 0 ?
+                        atoi(v) : 256;
+            if (n != g_vk_early_submit) {
+                fprintf(stderr, "vk-early-submit: %d\n", n);
+                g_vk_early_submit = n;
+            }
+        }
+        {
             extern int g_nv2a_ubo_cmp;
             extern uint64_t g_nv2a_ubo_updates, g_nv2a_ubo_changed,
                 g_nv2a_ubo_missed;
@@ -830,6 +866,71 @@ static uint64_t texture_content_hash(TextureBinding *binding, hwaddr base,
 
 // FIXME: Make sure we update sampler when data matches. Should we add filtering
 // options to the textureshape?
+/*
+ * A place for size bytes of texture data, and later the commands to copy them.
+ *
+ * Copying each texture in a submit of its own, and waiting for the GPU to be
+ * idle after it, also waits for all the draws submitted early (MGS2: 2 textures
+ * a frame, FINDINGS DP).  The data is kept until the batch ends instead, and
+ * the copy goes in front of the draws recorded since the last submit, where the
+ * submit of its own put it too.
+ */
+typedef struct TextureUpload {
+    StorageBuffer *staging;
+    VkDeviceSize offset;
+    uint8_t *mapped;
+    bool queued;
+} TextureUpload;
+
+static TextureUpload begin_upload(PGRAPHState *pg, size_t size)
+{
+    PGRAPHVkState *r = pg->vk_renderer_state;
+    TextureUpload u = { .staging = &r->storage_buffers[BUFFER_TEXTURE_STAGING] };
+    const int alignment = 256;
+
+    if (r->queue_uploads &&
+        !pgraph_vk_buffer_has_space_for(pg, BUFFER_TEXTURE_STAGING, size,
+                                        alignment)) {
+        /* Also puts what is queued before a copy that is not. */
+        pgraph_vk_finish(pg, VK_FINISH_REASON_NEED_BUFFER_SPACE);
+    }
+    u.queued = r->queue_uploads && size <= u.staging->buffer_size;
+    if (u.queued) {
+        u.offset = ROUND_UP(u.staging->buffer_offset, alignment);
+        u.staging->buffer_offset = u.offset + size;
+        u.mapped = u.staging->mapped + u.offset;
+    } else {
+        u.staging = &r->storage_buffers[BUFFER_STAGING_SRC];
+        assert(size <= u.staging->buffer_size);
+        VK_CHECK(vmaMapMemory(r->allocator, u.staging->allocation,
+                              (void *)&u.mapped));
+    }
+    return u;
+}
+
+/* The data is in place. */
+static VkCommandBuffer begin_upload_commands(PGRAPHState *pg,
+                                             TextureUpload *u, size_t size)
+{
+    PGRAPHVkState *r = pg->vk_renderer_state;
+
+    vmaFlushAllocation(r->allocator, u->staging->allocation, u->offset, size);
+    if (u->queued) {
+        return pgraph_vk_begin_upload_commands(pg);
+    }
+    vmaUnmapMemory(r->allocator, u->staging->allocation);
+    return pgraph_vk_begin_single_time_commands(pg);
+}
+
+static void end_upload_commands(PGRAPHState *pg, TextureUpload *u,
+                                VkCommandBuffer cmd)
+{
+    if (!u->queued) {
+        nv2a_profile_inc_counter(NV2A_PROF_QUEUE_SUBMIT_4);
+        pgraph_vk_end_single_time_commands(pg, cmd);
+    }
+}
+
 static void upload_texture_image(PGRAPHState *pg, int texture_idx,
                                  TextureBinding *binding)
 {
@@ -853,15 +954,8 @@ static void upload_texture_image(PGRAPHState *pg, int texture_idx,
         }
     }
 
-    assert(texture_data_size <=
-           r->storage_buffers[BUFFER_STAGING_SRC].buffer_size);
-
     // Copy texture data to mapped device buffer
-    uint8_t *mapped_memory_ptr;
-
-    VK_CHECK(vmaMapMemory(r->allocator,
-                          r->storage_buffers[BUFFER_STAGING_SRC].allocation,
-                          (void *)&mapped_memory_ptr));
+    TextureUpload upload = begin_upload(pg, texture_data_size);
 
     int num_regions = num_layers * state->levels;
     g_autofree VkBufferImageCopy *regions =
@@ -878,10 +972,10 @@ static void upload_texture_image(PGRAPHState *pg, int texture_idx,
             NV2A_VK_DPRINTF(" - Level %d, w=%d h=%d d=%d @ %08" HWADDR_PRIx,
                             level_idx, level->width, level->height,
                             level->depth, buffer_offset);
-            memcpy(mapped_memory_ptr + buffer_offset, level->decoded_data,
+            memcpy(upload.mapped + buffer_offset, level->decoded_data,
                    level->decoded_size);
             *region = (VkBufferImageCopy){
-                .bufferOffset = buffer_offset,
+                .bufferOffset = upload.offset + buffer_offset,
                 .bufferRowLength = 0, // Tightly packed
                 .bufferImageHeight = 0,
                 .imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
@@ -896,17 +990,10 @@ static void upload_texture_image(PGRAPHState *pg, int texture_idx,
             region++;
         }
     }
-    assert(buffer_offset <= r->storage_buffers[BUFFER_STAGING_SRC].buffer_size);
+    assert(buffer_offset <= texture_data_size);
 
-    vmaFlushAllocation(r->allocator,
-                       r->storage_buffers[BUFFER_STAGING_SRC].allocation, 0,
-                       VK_WHOLE_SIZE);
-
-    vmaUnmapMemory(r->allocator,
-                   r->storage_buffers[BUFFER_STAGING_SRC].allocation);
-
-    // FIXME: Use nondraw. Need to fill and copy tex buffer at once
-    VkCommandBuffer cmd = pgraph_vk_begin_single_time_commands(pg);
+    VkCommandBuffer cmd =
+        begin_upload_commands(pg, &upload, texture_data_size);
     pgraph_vk_begin_debug_marker(r, cmd, RGBA_GREEN, __func__);
 
     VkBufferMemoryBarrier host_barrier = {
@@ -915,7 +1002,7 @@ static void upload_texture_image(PGRAPHState *pg, int texture_idx,
         .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .buffer = r->storage_buffers[BUFFER_STAGING_SRC].buffer,
+        .buffer = upload.staging->buffer,
         .size = VK_WHOLE_SIZE
     };
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT,
@@ -927,7 +1014,7 @@ static void upload_texture_image(PGRAPHState *pg, int texture_idx,
                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     binding->current_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 
-    vkCmdCopyBufferToImage(cmd, r->storage_buffers[BUFFER_STAGING_SRC].buffer,
+    vkCmdCopyBufferToImage(cmd, upload.staging->buffer,
                            binding->image, binding->current_layout,
                            num_regions, regions);
 
@@ -936,9 +1023,8 @@ static void upload_texture_image(PGRAPHState *pg, int texture_idx,
                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     binding->current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-    nv2a_profile_inc_counter(NV2A_PROF_QUEUE_SUBMIT_4);
     pgraph_vk_end_debug_marker(r, cmd);
-    pgraph_vk_end_single_time_commands(pg, cmd);
+    end_upload_commands(pg, &upload, cmd);
 
     // Release decoded texture data
     for (int layer_idx = 0; layer_idx < num_layers; layer_idx++) {
@@ -1384,6 +1470,7 @@ static void create_dummy_texture(PGRAPHState *pg)
 
     r->dummy_texture = (TextureBinding){
         .key.scale = 1.0,
+        .coord_scale = 1.0,
         .image = texture_image,
         .current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         .allocation = texture_allocation,
@@ -1442,7 +1529,7 @@ find_replacement(PGRAPHState *pg, const TextureBinding *binding)
         return NULL;
     }
     return texture_replacement_find(
-        s->color_format, s->width, s->height,
+        s->color_format, s->width, s->height, s->pitch,
         (const uint8_t *)d->vram_ptr + binding->key.texture_vram_offset);
 }
 
@@ -1453,10 +1540,15 @@ choose_replacement(PGRAPHState *pg, TextureBinding *binding,
 {
     binding->replacement =
         surface_to_texture ? NULL : find_replacement(pg, binding);
+    binding->coord_scale = binding->key.scale;
     if (binding->replacement) {
+        binding->coord_scale = texture_replacement_scale(binding->replacement);
         texture_replacement_size(binding->replacement, &info->extent.width,
                                  &info->extent.height);
         info->mipLevels = texture_replacement_levels(binding->replacement);
+        if (texture_replacement_is_unpacked(binding->replacement)) {
+            info->format = VK_FORMAT_R8G8B8A8_UNORM;
+        }
     }
 }
 
@@ -1479,30 +1571,26 @@ static void upload_replacement(PGRAPHState *pg, TextureBinding *binding)
     NV2AState *d = container_of(pg, NV2AState, pgraph);
     PGRAPHVkState *r = pg->vk_renderer_state;
     const TextureReplacement *t = binding->replacement;
-    StorageBuffer *staging = &r->storage_buffers[BUFFER_STAGING_SRC];
     VkFormat format =
         kelvin_color_format_vk_map[binding->key.state.color_format].vk_format;
 
     nv2a_profile_inc_counter(NV2A_PROF_TEX_UPLOAD);
 
-    assert(texture_replacement_bytes(t) <= staging->buffer_size);
-    uint8_t *mapped;
-    VK_CHECK(vmaMapMemory(r->allocator, staging->allocation, (void *)&mapped));
+    const size_t size = texture_replacement_bytes(t);
+    TextureUpload upload = begin_upload(pg, size);
     /* Built in ordinary memory: each level is read to make the next. */
-    g_autofree uint8_t *image = g_malloc(texture_replacement_bytes(t));
+    g_autofree uint8_t *image = g_malloc(size);
     texture_replacement_build(
         t, (const uint8_t *)d->vram_ptr + binding->key.texture_vram_offset,
-        image);
-    memcpy(mapped, image, texture_replacement_bytes(t));
-    vmaFlushAllocation(r->allocator, staging->allocation, 0, VK_WHOLE_SIZE);
-    vmaUnmapMemory(r->allocator, staging->allocation);
+        binding->key.state.pitch, image);
+    memcpy(upload.mapped, image, size);
 
     VkBufferImageCopy regions[16];
     int levels = texture_replacement_levels(t);
     assert(levels <= ARRAY_SIZE(regions));
     unsigned int width, height;
     texture_replacement_size(t, &width, &height);
-    VkDeviceSize offset = 0;
+    VkDeviceSize offset = upload.offset;
     for (int i = 0; i < levels; i++) {
         regions[i] = (VkBufferImageCopy){
             .bufferOffset = offset,
@@ -1515,7 +1603,7 @@ static void upload_replacement(PGRAPHState *pg, TextureBinding *binding)
                   texture_replacement_bytes_per_pixel(t);
     }
 
-    VkCommandBuffer cmd = pgraph_vk_begin_single_time_commands(pg);
+    VkCommandBuffer cmd = begin_upload_commands(pg, &upload, size);
     pgraph_vk_begin_debug_marker(r, cmd, RGBA_GREEN, __func__);
 
     VkBufferMemoryBarrier host_barrier = {
@@ -1524,7 +1612,7 @@ static void upload_replacement(PGRAPHState *pg, TextureBinding *binding)
         .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .buffer = staging->buffer,
+        .buffer = upload.staging->buffer,
         .size = VK_WHOLE_SIZE
     };
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT,
@@ -1533,7 +1621,7 @@ static void upload_replacement(PGRAPHState *pg, TextureBinding *binding)
     pgraph_vk_transition_image_layout(pg, cmd, binding->image, format,
                                       binding->current_layout,
                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    vkCmdCopyBufferToImage(cmd, staging->buffer, binding->image,
+    vkCmdCopyBufferToImage(cmd, upload.staging->buffer, binding->image,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, levels,
                            regions);
     pgraph_vk_transition_image_layout(pg, cmd, binding->image, format,
@@ -1541,9 +1629,8 @@ static void upload_replacement(PGRAPHState *pg, TextureBinding *binding)
                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     binding->current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-    nv2a_profile_inc_counter(NV2A_PROF_QUEUE_SUBMIT_4);
     pgraph_vk_end_debug_marker(r, cmd);
-    pgraph_vk_end_single_time_commands(pg, cmd);
+    end_upload_commands(pg, &upload, cmd);
 }
 
 /* Fill binding's image, made for what the game's memory holds now. */
@@ -1825,7 +1912,7 @@ static void create_texture(PGRAPHState *pg, int texture_idx)
         .viewType = state.cubemap ?
             VK_IMAGE_VIEW_TYPE_CUBE :
             dimensionality_to_vk_image_view_type[state.dimensionality],
-        .format = vkf.vk_format,
+        .format = image_create_info.format,
         .subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
         .subresourceRange.baseMipLevel = 0,
         .subresourceRange.levelCount = image_create_info.mipLevels,

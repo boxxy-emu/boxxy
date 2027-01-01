@@ -165,7 +165,7 @@ void pgraph_vk_update_descriptor_sets(PGRAPHState *pg)
                                         r->device_props.limits.minUniformBufferOffsetAlignment);
 
     bool need_descriptor_write_reset =
-        (r->descriptor_set_index >= ARRAY_SIZE(r->descriptor_sets));
+        (r->descriptor_set_index >= r->max_descriptor_sets);
 
     if (need_descriptor_write_reset || need_ubo_staging_buffer_reset) {
         pgraph_vk_finish(pg, VK_FINISH_REASON_NEED_BUFFER_SPACE);
@@ -570,7 +570,7 @@ static void update_shader_uniforms(PGRAPHState *pg)
                                        &psh_values);
     for (int i = 0; i < 4; i++) {
         assert(r->texture_bindings[i] != NULL);
-        float scale = r->texture_bindings[i]->key.scale;
+        float scale = r->texture_bindings[i]->coord_scale;
 
         BasicColorFormatInfo f_basic =
             kelvin_color_format_info_map[pg->vk_renderer_state

@@ -94,6 +94,7 @@ static void pgraph_vk_flush(NV2AState *d)
     pgraph_vk_finish(pg, VK_FINISH_REASON_FLUSH);
     pgraph_vk_surface_flush(d);
     pgraph_vk_mark_textures_possibly_dirty(d, 0, memory_region_size(d->vram));
+    pgraph_vk_reset_vertex_shadow(pg->vk_renderer_state);
     pgraph_vk_update_vertex_ram_buffer(&d->pgraph, 0, d->vram_ptr,
                                        memory_region_size(d->vram));
     for (int i = 0; i < 4; i++) {

@@ -28,7 +28,8 @@ import java.io.File
  *           "original": "ab aa aa 3f",        // the bytes the game has there
  *           "patched":  "39 8e e3 3f" }       // the bytes to put there
  *       ],
- *       "textures": [ … ]                     // and/or images: see [ModTexture]
+ *       "textures": [ … ],                    // and/or images: see [ModTexture]
+ *       "sharpen": [ … ]                      // and/or the game's own, sharpened: see [ModSharpen]
  *     }
  *
  * A patch is written only where the original bytes are found, so a mod made
@@ -47,6 +48,7 @@ class Mod(
     val author: String,
     val patches: List<Patch>,
     val textures: List<ModTexture>,
+    val sharpen: List<ModSharpen>,
     val builtIn: Boolean,
     /** "16:9" if the game should be shown at 16:9 while the mod is on. */
     val aspect: String?,
@@ -73,6 +75,16 @@ class ModTexture(
     val format: String, val width: Int, val height: Int, val hash: Long,
     val image: String, val parts: IntArray,
 )
+
+/**
+ * Textures of one size and format to draw enlarged, with sharp edges, from the
+ * game's own pixels: "A8Y8 32x32 b3f0…,51e4…" with a hash for each, as above.
+ * The formats are AY8 and A8Y8, or for textures of any size, their rows one
+ * after the other, LU_AY8, LU_A8Y8, LU_A8R8G8B8 and LU_A4R4G4B4.  "any" for the
+ * hash is a texture the game adds to as it goes, such as its letters.  "marks" at the end is for
+ * a meter whose blue or brightness holds the order its marks go out in.
+ */
+class ModSharpen(val format: Int, val width: Int, val height: Int, val hashes: List<Long>, val marks: Boolean)
 
 class Patch(val address: Long, val original: ByteArray, val patched: ByteArray)
 
@@ -117,6 +129,11 @@ object Mods {
     /** Hand the images of [mods] to the renderer; before emulation starts. */
     fun sendTextures(context: Context, mods: List<Mod>) {
         for (m in mods) {
+            if (m.sharpen.isNotEmpty()) {
+                val done = m.sharpen.sumOf { s ->
+                    s.hashes.count { NativeInterface.sharpenTexture(s.format, s.width, s.height, it, s.marks) } }
+                Log.i(TAG, "${m.id}: $done of ${m.sharpen.sumOf { it.hashes.size }} to sharpen")
+            }
             if (m.textures.isEmpty()) continue
             val sent = m.textures.count { t ->
                 try { sendTexture(context, m, t) } catch (e: Exception) {
@@ -172,14 +189,28 @@ object Mods {
                 t.getString("hash").toULong(16).toLong(), image,
                 IntArray(parts.length() * 4) { parts.getJSONArray(it / 4).getInt(it % 4) })
         }
-        require(patches.isNotEmpty() || textures.isNotEmpty()) { "no patches or textures" }
+        val sharp = o.optJSONArray("sharpen") ?: JSONArray()
+        val sharpen = (0 until sharp.length()).map { sharpen(sharp.getString(it)) }
+        require(patches.isNotEmpty() || textures.isNotEmpty() || sharpen.isNotEmpty()) { "no patches or textures" }
         val title = o.getString("title").removePrefix("0x").lowercase()
         require(title.length == 8 && title.all { it in "0123456789abcdef" }) { "title must be 8 hex digits" }
         Mod(o.getString("id"), "t$title", o.optString("game").ifBlank { title.uppercase() },
-            o.getString("name"), o.optString("description"), o.optString("author"), patches, textures, builtIn,
+            o.getString("name"), o.optString("description"), o.optString("author"), patches, textures, sharpen, builtIn,
             o.optString("aspect").takeIf { it == "16:9" })
     } catch (e: Exception) {
         Log.w(TAG, "$file: not a valid mod: ${e.message}"); null
+    }
+
+    private fun sharpen(line: String): ModSharpen {
+        val f = line.trim().split(' ')
+        require(f.size == 3 || f.size == 4 && f[3] == "marks") { "sharpen: $line" }
+        val format = when (f[0]) {
+            "AY8" -> 0x01; "A8Y8" -> 0x1A; "LU_A8R8G8B8" -> 0x12; "LU_AY8" -> 0x1B; "LU_A8Y8" -> 0x20
+            "LU_A4R4G4B4" -> 0x1D
+            else -> throw IllegalArgumentException("format ${f[0]} is not supported")
+        }
+        val (w, h) = f[1].split('x').map { it.toInt() }
+        return ModSharpen(format, w, h, if (f[2] == "any") listOf(0L) else f[2].split(',').map { it.toULong(16).toLong() }, f.size == 4)
     }
 
     private fun hex(s: String): ByteArray {

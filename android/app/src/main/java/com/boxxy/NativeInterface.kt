@@ -172,7 +172,20 @@ object NativeInterface {
      * BLOCKS until the QEMU main loop has finished restoring — call it from a
      * background thread, never from the UI thread.
      */
-    external fun loadState(name: String): String?
+    external fun loadState(name: String, keepPlace: Boolean = false): String?
+
+    /**
+     * Back to where the game was when the last load with keepPlace replaced
+     * it, in-game saves included.  The place this leaves is kept in turn, so
+     * calling it again goes forward again.  Blocks; returns as [loadState].
+     */
+    external fun undoLoad(): String?
+
+    /** What [undoLoad] would do: 0 nothing, 1 undo a load, 2 undo the undo. */
+    external fun getUndoState(): Int
+
+    /** Forget that place, freeing about 70 MB.  Blocks. */
+    external fun dropUndo()
 
     /** Game companions: guest RAM from [addr] into the direct buffer [out] (its
      *  first [len] bytes).  False outside RAM or before the machine exists. */
@@ -197,6 +210,9 @@ object NativeInterface {
      *  See hw/xbox/nv2a/pgraph/vk/texture-replace.h. */
     external fun addTexture(format: Int, width: Int, height: Int, hash: Long, scale: Int,
                             rects: IntArray, pixels: ByteArray): Boolean
+
+    /** The same, without an image: draw that texture enlarged with sharp edges.  [marks]: it is a meter's. */
+    external fun sharpenTexture(format: Int, width: Int, height: Int, hash: Long, marks: Boolean): Boolean
 
     /** Diagnostics (debuggable builds only): copy of guest physical memory. */
     external fun debugReadPhys(addr: Long, len: Int): ByteArray?
@@ -264,6 +280,12 @@ object NativeInterface {
      * effect until the next launch.
      */
     external fun setSkipBootAnim(enabled: Boolean)
+
+    /**
+     * This launch loads a save state right away, so the save library puts no
+     * in-game saves back first.  Must precede [startEmulation].
+     */
+    external fun setResumeLaunch(resume: Boolean)
 
     /**
      * Networking for the emulated Xbox (NAT), and the upstream DNS server its

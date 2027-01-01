@@ -137,6 +137,7 @@ typedef struct NV2AStats {
         int64_t t_us;
         int cpu_us;
         int fence_us;
+        int idle_us;    /* and in vkQueueWaitIdle */
     } frame_working, frame_history[NV2A_PROF_NUM_FRAMES];
     unsigned int frame_ptr;
 } NV2AStats;

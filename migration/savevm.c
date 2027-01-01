@@ -3397,50 +3397,42 @@ static bool xstate_loadable(const char *dir, const QEMUSnapshotInfo *sn)
     return access(path, R_OK) == 0;
 }
 
-/* Main loop, BQL held.  Stops the VM, captures, snapshots the disk, resumes. */
-bool xemu_fast_save_begin(const char *name, const char *dir, Error **errp)
+/* The disk to snapshot, or NULL if the machine can't be saved now. */
+static BlockDriverState *xstate_can_save(Error **errp)
 {
-    RunState saved_state = runstate_get();
-    BlockDriverState *bs;
-    QEMUFile *f;
-    int ret;
-    int64_t t0 = get_clock(), t1, t2;
-    g_autoptr(GDateTime) now = g_date_time_new_now_local();
-
-    GLOBAL_STATE_CODE();
-    assert(!xs_pending.data);
-
     if (!migrate_can_snapshot(errp) || migration_is_blocked(errp) ||
         !bdrv_all_can_snapshot(false, NULL, errp)) {
-        return false;
+        return NULL;
     }
-    bs = bdrv_all_find_vmstate_bs(NULL, false, NULL, errp);
-    if (!bs) {
-        return false;
-    }
+    return bdrv_all_find_vmstate_bs(NULL, false, NULL, errp);
+}
 
-    global_state_store();
-    vm_stop(RUN_STATE_SAVE_VM);
-
+/* The machine state to memory and a disk snapshot to go with it.  The VM is
+ * stopped, its devices told RUN_STATE_SAVE_VM.  *data is the caller's even
+ * on failure.  *t_state: when the state was done. */
+static int xstate_capture(BlockDriverState *bs, const char *name,
+                          uint8_t **data, size_t *size, QEMUSnapshotInfo *sn,
+                          int64_t *t_state, Error **errp)
+{
+    g_autoptr(GDateTime) now = g_date_time_new_now_local();
     QIOChannelBuffer *bioc = qio_channel_buffer_new(80 * 1024 * 1024);
-    f = qemu_file_new_output(QIO_CHANNEL(bioc));
-    ret = qemu_savevm_state(f, errp);
+    QEMUFile *f = qemu_file_new_output(QIO_CHANNEL(bioc));
+    int ret = qemu_savevm_state(f, errp);
+
     qemu_fflush(f);
     /* Take the data before closing: closing a buffer channel frees it. */
-    xs_pending.data = bioc->data;
-    xs_pending.size = bioc->usage;
+    *data = bioc->data;
+    *size = bioc->usage;
     bioc->data = NULL;
     bioc->capacity = bioc->usage = bioc->offset = 0;
     qemu_fclose(f);
-    t1 = get_clock();
-    if (ret == 0 && xs_pending.size == 0) {
+    *t_state = get_clock();
+    if (ret == 0 && *size == 0) {
         error_setg(errp, "The machine state came out empty");
         ret = -1;
     }
 
     if (ret == 0) {
-        QEMUSnapshotInfo *sn = &xs_pending.sn;
-
         memset(sn, 0, sizeof(*sn));
         pstrcpy(sn->name, sizeof(sn->name), name);
         sn->date_sec = g_date_time_to_unix(now);
@@ -3451,6 +3443,30 @@ bool xemu_fast_save_begin(const char *name, const char *dir, Error **errp)
         ret = bdrv_all_create_snapshot(sn, bs, 0, false, NULL, errp);
         bdrv_drain_all_end();
     }
+    return ret;
+}
+
+/* Main loop, BQL held.  Stops the VM, captures, snapshots the disk, resumes. */
+bool xemu_fast_save_begin(const char *name, const char *dir, Error **errp)
+{
+    RunState saved_state = runstate_get();
+    BlockDriverState *bs;
+    int ret;
+    int64_t t0 = get_clock(), t1, t2;
+
+    GLOBAL_STATE_CODE();
+    assert(!xs_pending.data);
+
+    bs = xstate_can_save(errp);
+    if (!bs) {
+        return false;
+    }
+
+    global_state_store();
+    vm_stop(RUN_STATE_SAVE_VM);
+
+    ret = xstate_capture(bs, name, &xs_pending.data, &xs_pending.size,
+                         &xs_pending.sn, &t1, errp);
     t2 = get_clock();
     vm_resume(saved_state);
 
@@ -3684,16 +3700,17 @@ int xemu_fast_prune(const char *dir)
  */
 bool xemu_load_touched;
 
+static bool xstate_apply(const QEMUSnapshotInfo *sn, QIOChannel *ioc,
+                         Error **errp);
+
 bool xemu_fast_load(const char *name, const char *dir, bool *handled,
                     Error **errp)
 {
-    MigrationIncomingState *mis = migration_incoming_get_current();
     BlockDriverState *bs;
     g_autofree QEMUSnapshotInfo *all = NULL;
     QEMUSnapshotInfo *sn = NULL;
     XemuStateHeader h;
-    QEMUFile *f;
-    int n, fd, ret;
+    int n, fd;
 
     *handled = false;
     bs = bdrv_all_find_vmstate_bs(NULL, false, NULL, errp);
@@ -3727,19 +3744,163 @@ bool xemu_fast_load(const char *name, const char *dir, bool *handled,
         return false;
     }
 
+    return xstate_apply(sn, QIO_CHANNEL(qio_channel_file_new_fd(fd)), errp);
+}
+
+/*
+ * Undo load.  A load replaces the game being played; what it replaces is kept
+ * here until the game is closed: the machine state in memory (~70 MB, nothing
+ * written), the disk as a snapshot under a name of its own.  Undoing is itself
+ * a load, so it keeps the place it leaves in turn, and can be undone.
+ *
+ * Deleting a snapshot is slow for a moment of play (see above), so replaced
+ * ones wait for xemu_undo_clean(): when paused, leaving or starting.  The
+ * last also removes those of a run that was killed.
+ */
+#define UNDO_NAME "boxxy-undo"
+
+typedef struct XemuUndo {
+    uint8_t *data;                      /* NULL: none */
+    size_t size;
+    QEMUSnapshotInfo sn;
+} XemuUndo;
+
+static XemuUndo xs_undo, xs_undo_new;   /* _new: until the load is through */
+static bool xs_undo_stale = true;       /* snapshots to delete, perhaps */
+
+static void undo_forget(XemuUndo *u)
+{
+    if (u->data) {
+        g_free(u->data);
+        xs_undo_stale = true;
+    }
+    memset(u, 0, sizeof(*u));
+}
+
+bool xemu_undo_possible(Error **errp)
+{
+    return xstate_can_save(errp) != NULL;
+}
+
+/* Main loop, BQL held, VM stopped and told RUN_STATE_SAVE_VM, just before a
+ * load.  Nothing is replaced until xemu_undo_commit(). */
+bool xemu_undo_capture(Error **errp)
+{
+    BlockDriverState *bs = xstate_can_save(errp);
+    int64_t t0 = get_clock(), t1 = t0;
+
+    undo_forget(&xs_undo_new);
+    if (!bs) {
+        return false;
+    }
+    global_state_store();
+    if (xstate_capture(bs, UNDO_NAME, &xs_undo_new.data, &xs_undo_new.size,
+                       &xs_undo_new.sn, &t1, errp) < 0) {
+        undo_forget(&xs_undo_new);
+        return false;
+    }
+    xs_undo_new.data = g_realloc(xs_undo_new.data, xs_undo_new.size);
+    fprintf(stderr, "undo: kept %zu KB | state %.1f ms, disk snapshot %.1f ms\n",
+            xs_undo_new.size / 1024, (t1 - t0) / 1e6, (get_clock() - t1) / 1e6);
+    return true;
+}
+
+/* After the load.  loaded: the game is another one now, so what was captured
+ * (or nothing, if that failed) is what undo goes back to. */
+void xemu_undo_commit(bool loaded)
+{
+    if (loaded) {
+        undo_forget(&xs_undo);
+        xs_undo = xs_undo_new;
+        memset(&xs_undo_new, 0, sizeof(xs_undo_new));
+    } else {
+        undo_forget(&xs_undo_new);
+    }
+}
+
+bool xemu_undo_have(void)
+{
+    return xs_undo.data != NULL;
+}
+
+void xemu_undo_drop(void)
+{
+    undo_forget(&xs_undo);
+}
+
+/* As xemu_fast_load().  The state is used up; its disk snapshot goes with the
+ * commit. */
+bool xemu_undo_load(Error **errp)
+{
+    if (!xs_undo.data) {
+        error_setg(errp, "There is no load to undo");
+        return false;
+    }
+    QIOChannelBuffer *bioc = qio_channel_buffer_new(0);
+    g_free(bioc->data);
+    bioc->data = xs_undo.data;
+    bioc->capacity = bioc->usage = xs_undo.size;
+    xs_undo.data = NULL;
+    xs_undo_stale = true;
+    return xstate_apply(&xs_undo.sn, QIO_CHANNEL(bioc), errp);
+}
+
+/* Main loop, BQL held: paused, leaving or starting.  Deletes the snapshots no
+ * longer needed. */
+void xemu_undo_clean(void)
+{
+    BlockDriverState *bs;
+    g_autofree QEMUSnapshotInfo *all = NULL;
+    int n, deleted = 0;
+    int64_t t0 = get_clock();
+
+    if (!xs_undo_stale) {
+        return;
+    }
+    bs = bdrv_all_find_vmstate_bs(NULL, false, NULL, NULL);
+    if (!bs) {
+        return;
+    }
+    n = xstate_find_all(bs, UNDO_NAME, &all);
+    xs_undo_stale = false;
+    if (n <= (xs_undo.data ? 1 : 0)) {
+        return;
+    }
+    bdrv_drain_all_begin();
+    bdrv_graph_rdlock_main_loop();
+    for (int i = 0; i < n; i++) {
+        if (xs_undo.data && !strcmp(all[i].id_str, xs_undo.sn.id_str)) {
+            continue;
+        }
+        deleted += bdrv_snapshot_delete(bs, all[i].id_str, NULL, NULL) == 0;
+    }
+    bdrv_graph_rdunlock_main_loop();
+    bdrv_drain_all_end();
+    fprintf(stderr, "undo: deleted %d old snapshot(s) in %.1f ms\n", deleted,
+            (get_clock() - t0) / 1e6);
+}
+
+/* The disk goes back to the snapshot, the machine to the state in ioc (which
+ * this takes). */
+static bool xstate_apply(const QEMUSnapshotInfo *sn, QIOChannel *ioc,
+                         Error **errp)
+{
+    MigrationIncomingState *mis = migration_incoming_get_current();
+    QEMUFile *f;
+    int ret;
+
     replay_flush_events();
     bdrv_drain_all_begin();
     xemu_load_touched = true;
     ret = bdrv_all_goto_snapshot(sn->id_str, false, NULL, errp);
     if (ret < 0) {
-        close(fd);
+        object_unref(OBJECT(ioc));
         bdrv_drain_all_end();
         return false;
     }
 
-    QIOChannelFile *fioc = qio_channel_file_new_fd(fd);
-    f = qemu_file_new_input(QIO_CHANNEL(fioc));
-    object_unref(OBJECT(fioc));
+    f = qemu_file_new_input(ioc);
+    object_unref(OBJECT(ioc));
 
     qemu_system_reset(SHUTDOWN_CAUSE_SNAPSHOT_LOAD);
     mis->from_src_file = f;

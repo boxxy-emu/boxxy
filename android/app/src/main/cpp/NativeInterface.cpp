@@ -314,6 +314,17 @@ Java_com_boxxy_NativeInterface_addTexture(JNIEnv *env, jclass clazz, jint format
                                         (int)(r.size() / 4), (const uint8_t *)p.data(), p.size());
 }
 
+/* One of the game's textures to sharpen; before emulation starts. */
+extern "C" bool nv2a_add_texture_sharpening(unsigned int color_format, unsigned int width,
+                                            unsigned int height, uint64_t hash, bool marks);
+
+JNIEXPORT jboolean JNICALL
+Java_com_boxxy_NativeInterface_sharpenTexture(JNIEnv *env, jclass clazz, jint format, jint width,
+                                              jint height, jlong hash, jboolean marks) {
+    return width > 0 && height > 0 &&
+           nv2a_add_texture_sharpening(format, width, height, (uint64_t)hash, marks);
+}
+
 /* The game's mods, for when a save state is loaded (xemu_android_set_mods).
  * One element per patch; [original] and [patched] hold all their bytes, end
  * to end. */
@@ -373,12 +384,32 @@ Java_com_boxxy_NativeInterface_debugReadPhys(JNIEnv *env, jclass clazz, jlong ad
 
 /* Returns null on success, or the reason it failed. */
 JNIEXPORT jstring JNICALL
-Java_com_boxxy_NativeInterface_loadState(JNIEnv *env, jclass clazz, jstring name) {
+Java_com_boxxy_NativeInterface_loadState(JNIEnv *env, jclass clazz, jstring name,
+                                         jboolean keepPlace) {
     std::string s = jstringToString(env, name);
-    if (xemu_android_load_state(s.c_str())) {
+    if (xemu_android_load_state(s.c_str(), (bool)keepPlace)) {
         return nullptr;
     }
     return env->NewStringUTF(xemu_android_last_state_error());
+}
+
+/* Returns null on success, or the reason it failed. */
+JNIEXPORT jstring JNICALL
+Java_com_boxxy_NativeInterface_undoLoad(JNIEnv *env, jclass clazz) {
+    if (xemu_android_undo_load()) {
+        return nullptr;
+    }
+    return env->NewStringUTF(xemu_android_last_state_error());
+}
+
+JNIEXPORT jint JNICALL
+Java_com_boxxy_NativeInterface_getUndoState(JNIEnv *env, jclass clazz) {
+    return xemu_android_undo_state();
+}
+
+JNIEXPORT void JNICALL
+Java_com_boxxy_NativeInterface_dropUndo(JNIEnv *env, jclass clazz) {
+    xemu_android_undo_drop();
 }
 
 JNIEXPORT void JNICALL
@@ -433,6 +464,12 @@ JNIEXPORT void JNICALL
 Java_com_boxxy_NativeInterface_startBenchmark(JNIEnv *env, jclass clazz,
                                              jint frames) {
     xemu_android_benchmark_start((int)frames);
+}
+
+JNIEXPORT void JNICALL
+Java_com_boxxy_NativeInterface_setResumeLaunch(JNIEnv *env, jclass clazz,
+                                              jboolean resume) {
+    xemu_android_set_resume_launch((bool)resume);
 }
 
 JNIEXPORT void JNICALL

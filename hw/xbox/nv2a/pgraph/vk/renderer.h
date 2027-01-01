@@ -97,6 +97,7 @@ enum Buffer {
     BUFFER_VERTEX_INLINE_STAGING,
     BUFFER_UNIFORM,
     BUFFER_UNIFORM_STAGING,
+    BUFFER_TEXTURE_STAGING,
     BUFFER_COUNT
 };
 
@@ -107,6 +108,7 @@ typedef struct StorageBuffer {
     VmaAllocation allocation;
     VkMemoryPropertyFlags properties;
     size_t buffer_offset;
+    size_t synced_offset; /* staging: what earlier submits copied */
     size_t buffer_size;
     uint8_t *mapped;
 } StorageBuffer;
@@ -150,6 +152,7 @@ typedef struct SurfaceBinding {
     bool initialized;
     bool color_rendered;    /* a colour draw or clear has landed since the
                              * surface was created from guest memory */
+    uint32_t busy_submit;   /* dropped with this batch still using it, or 0 */
 } SurfaceBinding;
 
 typedef struct ShaderModuleInfo {
@@ -257,6 +260,8 @@ typedef struct TextureBinding {
     uint32_t submit_time;
     /* What the image holds instead of the game's own texture, or NULL. */
     const struct TextureReplacement *replacement;
+    /* Of the image's texels to the game's; for coordinates given in texels. */
+    float coord_scale;
 } TextureBinding;
 
 typedef struct QueryReport {
@@ -376,6 +381,8 @@ typedef struct PGRAPHVkComputeState {
     ComputePipeline *pipeline_cache_entries;
 } PGRAPHVkComputeState;
 
+#define MAX_BATCH_SUBMITS 16
+
 typedef struct PGRAPHVkState {
     uint32_t vk_api_version;
     VkInstance instance;
@@ -408,10 +415,14 @@ typedef struct PGRAPHVkState {
 
     VkQueue queue;
     VkCommandPool command_pool;
-    VkCommandBuffer command_buffers[2];
+    /* One set (main, aux, upload) and semaphore for each submit of a batch: see
+     * submit_early() in draw.c. */
+    VkCommandBuffer command_buffers[3 * MAX_BATCH_SUBMITS];
+    VkSemaphore command_buffer_semaphores[MAX_BATCH_SUBMITS];
+    int batch_submit;
+    int draws_since_submit;
 
     VkCommandBuffer command_buffer;
-    VkSemaphore command_buffer_semaphore;
     VkFence command_buffer_fence;
     unsigned int command_buffer_start_time;
     bool in_command_buffer;
@@ -419,8 +430,11 @@ typedef struct PGRAPHVkState {
 
     VkCommandBuffer aux_command_buffer;
     bool in_aux_command_buffer;
+    VkCommandBuffer upload_command_buffer; /* runs before command_buffer */
+    bool in_upload_command_buffer;
+    bool queue_uploads;                    /* in this batch */
 
-    VkFramebuffer framebuffers[50];
+    VkFramebuffer framebuffers[200];
     int framebuffer_index;
     bool framebuffer_dirty;
 
@@ -439,8 +453,9 @@ typedef struct PGRAPHVkState {
 
     VkDescriptorPool descriptor_pool;
     VkDescriptorSetLayout descriptor_set_layout;
-    VkDescriptorSet descriptor_sets[1024];
+    VkDescriptorSet descriptor_sets[4096];
     int descriptor_set_index;
+    int max_descriptor_sets; /* used before a batch must end */
 
     StorageBuffer storage_buffers[BUFFER_COUNT];
 
@@ -448,6 +463,14 @@ typedef struct PGRAPHVkState {
     size_t num_vertex_ram_buffer_syncs;
     unsigned long *uploaded_bitmap;
     size_t bitmap_size;
+
+    /* Vertex data rewritten while queued draws still read the old: see
+     * resolve_vertex_ram_range() in draw.c. */
+    hwaddr vertex_attribute_starts[NV2A_VERTEXSHADER_ATTRIBUTES];
+    uint32_t *vertex_shadow_pages;       /* page -> page in the buffer, 0: its own */
+    unsigned long *vertex_stale_bitmap;  /* in-place copy older than guest memory */
+    size_t vertex_shadow_used;           /* pages */
+    unsigned int vertex_shadow_resets;
 
     VkVertexInputAttributeDescription vertex_attribute_descriptions[NV2A_VERTEXSHADER_ATTRIBUTES];
     int vertex_attribute_to_description_location[NV2A_VERTEXSHADER_ATTRIBUTES];
@@ -572,6 +595,8 @@ VkDeviceSize pgraph_vk_append_to_buffer(PGRAPHState *pg, int index, void **data,
 // command.c
 void pgraph_vk_init_command_buffers(PGRAPHState *pg);
 void pgraph_vk_finalize_command_buffers(PGRAPHState *pg);
+void pgraph_vk_use_command_buffers(PGRAPHVkState *r, int n);
+VkCommandBuffer pgraph_vk_begin_upload_commands(PGRAPHState *pg);
 VkCommandBuffer pgraph_vk_begin_single_time_commands(PGRAPHState *pg);
 void pgraph_vk_end_single_time_commands(PGRAPHState *pg, VkCommandBuffer cmd);
 
@@ -588,6 +613,9 @@ void pgraph_vk_bind_vertex_attributes(NV2AState *d, unsigned int min_element,
                                       unsigned int inline_stride,
                                       unsigned int provoking_element);
 void pgraph_vk_bind_vertex_attributes_inline(NV2AState *d);
+/* Room after guest memory in BUFFER_VERTEX_RAM, for redirected vertex data. */
+#define VERTEX_SHADOW_SIZE (16 * 1024 * 1024)
+void pgraph_vk_reset_vertex_shadow(PGRAPHVkState *r);
 void pgraph_vk_update_vertex_ram_buffer(PGRAPHState *pg, hwaddr offset, void *data,
                                     VkDeviceSize size);
 VkDeviceSize pgraph_vk_update_index_buffer(PGRAPHState *pg, void *data,

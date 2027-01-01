@@ -221,6 +221,15 @@ class BottomPanelState {
     val perf = mutableStateOf(PerfSnapshot())
     val slots = mutableStateOf<List<SlotInfo>>(emptyList())
     val busy = mutableStateOf(false)
+    /** NativeInterface.getUndoState(): 0 nothing to undo, 1 a load, 2 an undo.
+     *  While there is, the Load screen has a row for it below the slots. */
+    val undo = mutableIntStateOf(0)
+    /** What was just loaded ("Loaded slot 3"), with an Undo button beside it
+     *  on any tab for a few seconds (UndoBar). */
+    val undoOffer = mutableStateOf<String?>(null)
+    /** That bar in the window, empty when there is none: a touch on it does
+     *  not bring the controller over, as the game is about to go on. */
+    var undoArea = Rect.Zero
     val activeSlot = mutableStateOf<Int?>(null)
     /** The controller's A press flashes the tile it pressed, as a tap does:
      *  [pulseCount] changes on every press, for the tile at [pulseIndex] on
@@ -256,7 +265,8 @@ class BottomPanelState {
     fun tileCount(): Int = when (screen.value) {
         Screen.HOME -> quickActions.value.size +
                        (if (editing.value) QuickAction.available(quickActions.value).size else 0)
-        Screen.SAVE_SLOTS, Screen.LOAD_SLOTS -> slots.value.size
+        Screen.SAVE_SLOTS -> slots.value.size
+        Screen.LOAD_SLOTS -> slots.value.size + (if (undo.intValue != 0) 1 else 0)
         Screen.CONFIRM_EXIT -> 2
         Screen.PERF, Screen.COMPANION -> 0
     }
@@ -310,6 +320,7 @@ enum class QuickAction {
 interface BottomPanelActions {
     fun onSelectTab(tab: BottomPanelState.Tab)
     fun onQuickAction(action: QuickAction)
+    fun onUndoLoad()
     /** Start or finish rearranging the Quick tab. */
     fun onEditQuick(editing: Boolean)
     /** In the editor: add (at the end) or remove one action. */
@@ -395,7 +406,8 @@ class BottomScreenPresentation(
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             swallowing = actions.onPanelTouched()
-            tap = !swallowing && !state.tabArea.contains(Offset(event.x, event.y))
+            tap = !swallowing && !state.tabArea.contains(Offset(event.x, event.y)) &&
+                  !state.undoArea.contains(Offset(event.x, event.y))
             downX = event.x; downY = event.y
             /* Rearranging, a drag is not a swipe to another tab either. */
             if (tap && state.editing.value) actions.onPanelTapped()
@@ -459,7 +471,8 @@ private fun BottomPanel(state: BottomPanelState, actions: BottomPanelActions) {
 
     val dim = state.sleep.value == BottomPanelState.Sleep.DIM
     val here = state.controllerHere.value
-    val statusAlpha = statusAlpha(state)
+    /* The bar says it instead. */
+    val statusAlpha = if (state.undoOffer.value != null) 0f else statusAlpha(state)
     /* Over the companion the hints fade; elsewhere they swap with the summary. */
     val hintsFade by animateFloatAsState(if (here) 1f else 0f,
         if (current != BottomPanelState.Tab.COMPANION) snap() else tween(HINTS_MS), label = "hints")
@@ -542,6 +555,10 @@ private fun BottomPanel(state: BottomPanelState, actions: BottomPanelActions) {
             if (look != null && !state.editing.value) {
                 CornerTabs(state, actions, tabs, shown, Modifier.align(Alignment.TopEnd))
             }
+            /* Over a game's view, above what it keeps along the bottom (Halo's ammo and shield). */
+            UndoBar(state, actions, Modifier.align(Alignment.BottomCenter).padding(
+                start = 20.dp, end = 20.dp,
+                bottom = if (current == BottomPanelState.Tab.COMPANION) 88.dp else 40.dp))
         }
     }
 }
@@ -1046,6 +1063,54 @@ private fun SlotGrid(state: BottomPanelState, actions: BottomPanelActions) {
             onClick = { actions.onSlot(s.number) },
             pulse = state.pulseFor(state.screen.value, index),
         )
+    }
+    if (!isSave && state.undo.intValue != 0) {
+        Spacer(Modifier.height(10.dp))
+        Box(Modifier.fillMaxWidth().height(52.dp)) {
+            PanelTile(
+                label = if (state.undo.intValue == 2) "Redo last load" else "Undo last load",
+                focused = focusFor(state, state.screen.value) == slots.size,
+                enabled = !state.busy.value && state.slotDone.value == null,
+                onClick = { actions.onUndoLoad() },
+                pulse = state.pulseFor(state.screen.value, slots.size),
+            )
+        }
+    }
+}
+
+/**
+ * After a load, on whichever tab is open: what was loaded, and the way back.
+ * Touch only -- the controller is back in the game by then; for it, and once
+ * this has gone, the Load screen has the same.
+ */
+@Composable
+private fun UndoBar(state: BottomPanelState, actions: BottomPanelActions, modifier: Modifier) {
+    val scheme = MaterialTheme.colorScheme
+    val offer = state.undoOffer.value
+    val shown = offer != null && !state.editing.value &&
+                state.screen.value != BottomPanelState.Screen.LOAD_SLOTS
+    val alpha by animateFloatAsState(if (shown) 1f else 0f, tween(HINTS_MS), label = "undo")
+    /* What it says stays while it fades out. */
+    var text by remember { mutableStateOf("") }
+    var redo by remember { mutableStateOf(false) }
+    if (shown) { text = offer.orEmpty(); redo = state.undo.intValue == 2 }
+    if (!shown) state.undoArea = Rect.Zero
+    if (alpha == 0f) return
+    Surface(
+        shape = MaterialTheme.shapes.medium,
+        color = scheme.surfaceVariant,
+        contentColor = scheme.onSurfaceVariant,
+        border = BorderStroke(1.dp, scheme.outline.copy(alpha = 0.5f)),
+        modifier = modifier.fillMaxWidth().alpha(alpha)
+            .onGloballyPositioned { state.undoArea = if (shown) it.boundsInWindow() else Rect.Zero },
+    ) {
+        Row(Modifier.padding(start = 16.dp, end = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+            TextButton(onClick = { actions.onUndoLoad() }, enabled = shown) {
+                Text(cased(if (redo) "Redo" else "Undo"), style = MaterialTheme.typography.titleMedium,
+                     color = scheme.primary)
+            }
+        }
     }
 }
 

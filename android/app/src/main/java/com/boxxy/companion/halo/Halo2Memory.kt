@@ -34,6 +34,11 @@ import kotlin.math.sqrt
  *  - The player's unit: the number of the weapon in hand +0x212 (a second one +0x213, or -1), their handles from
  *    +0x218, the grenade thrown next +0x23C (0 frag, 1 plasma), frags +0x23E and
  *    plasmas +0x23F.  Checked by writing them: the game showed the same.
+ *  - Machines (lifts, doors) are objects too, type 7.  Any object: at +0x114 the size
+ *    and at +0x116 the offset in it of its parts' places, 52 bytes each (scale, forward,
+ *    left, up, position).  Its tag has its model at +0x38, and that its collision model
+ *    at +0xC: from +0x1C regions (12 bytes), in each from +4 permutations (20), in each
+ *    from +4 the shapes (68): the part's number, and at +4 a BSP like a section's.
  *  - A weapon: heat +0x180 and battery used +0x184 (0 to 1), rounds in reserve
  *    +0x22A and loaded +0x22C; its tag's magazines at +0x2C0 (reserve at most +8,
  *    in a magazine +10).
@@ -55,7 +60,8 @@ import kotlin.math.sqrt
  */
 internal class Halo2Live : HaloSource {
     private var level: Halo2Level? = null
-    private var sections: List<HaloSectionRef> = emptyList()
+    override var sections: List<HaloSectionRef> = emptyList(); private set
+    override var joins: List<HaloJoin> = emptyList(); private set
     private var tags = 0L
     private var tagsAt = 0L
     private var key = 0L
@@ -91,7 +97,7 @@ internal class Halo2Live : HaloSource {
         val body = HaloBody(addr, vehicle, POSITION, if (vehicle) FORWARD else AIM, UP)
         val cluster = u16(o, ROOM).let { if (it == 0xFFFF) -1 else it }
         return HaloSnapshot(lv.map, shown, cluster, pos, body.heading(o),
-                            markers = markers(lv, pos, addr, at),
+                            markers = markers(lv, pos, addr, at), movers = movers(pos),
                             speed = if (vehicle) speed(o) else null,
                             flying = vehicle && flies(u32(o, 0)),
                             vehicle = if (vehicle) HaloVehicle(craft, o.getFloat(HEALTH).coerceIn(0f, 1f)) else null,
@@ -137,9 +143,29 @@ internal class Halo2Live : HaloSource {
         sections = (0 until n).map { i ->
             HaloSectionRef(i, "$i", u32(list!!, i * 68 + 8), list.getInt(i * 68 + 4), entry(u32(list, i * 68 + 20)))
         }
-        if (key != (table shl 32 or count)) { turrets.clear(); vehicleTag = -1; weaponTag = -1; wordsTag = -1 }     // other tags
+        joins = if (level == null) emptyList() else joins(phys(u32(e, 8)), n)
+        if (key != (table shl 32 or count)) { turrets.clear(); shapes.clear(); weapons.clear(); vehicleTag = -1; wordsTag = -1 }     // other tags
         key = table shl 32 or count; tagsAt = now
         return true
+    }
+
+    /** Where sections change, as in Halo: the switches (+304, 14 bytes: trigger volume, from, to)
+     *  and the volumes (+264, 68 bytes: forward at 12, up, a corner, the size). */
+    private fun joins(scnr: Long, sections: Int): List<HaloJoin> {
+        val b = GuestRam.read(scnr + 264, 48) ?: return emptyList()
+        val volumes = b.getInt(0); val n = b.getInt(40)
+        if (n !in 1..256 || volumes !in 1..4096) return emptyList()
+        val list = GuestRam.read(phys(u32(b, 44)), n * 14) ?: return emptyList()
+        val ends = ArrayList<IntArray>(); val boxes = ArrayList<FloatArray>()
+        for (i in 0 until n) {
+            val at = list.getShort(i * 14).toInt(); val from = list.getShort(i * 14 + 2).toInt(); val to = list.getShort(i * 14 + 4).toInt()
+            if (at !in 0 until volumes || from !in 0 until sections || to !in 0 until sections || from == to) continue
+            if (level?.cutscenes?.let { from in it || to in it } == true) continue
+            val v = GuestRam.read(phys(u32(b, 4)) + at * 68 + 12, 48) ?: continue
+            ends += intArrayOf(from, to)
+            boxes += FloatArray(12) { k -> v.getFloat(4 * (if (k < 3) k + 6 else if (k < 9) k - 3 else k)) }
+        }
+        return HaloJoin.of(ends, boxes)
     }
 
     /** The latest objective given and not yet finished, in the game's language, or null. */
@@ -238,31 +264,29 @@ internal class Halo2Live : HaloSource {
         val u = GuestRam.read(unit, UNIT) ?: return null
         val health = u.getFloat(HEALTH); val shield = u.getFloat(HEALTH + 4)
         if (!(health > 0f && health <= 1f) || !(shield >= 0f && shield < 10f)) return null
-        val inHand = u.get(IN_HAND).toInt()
+        fun held(at: Int) = u.get(at).toInt().let { if (it in 0..3) weapon(u32(u, WEAPONS + it * 4)) else null }
         return HaloVitals(shield, health, u.get(GRENADES + 2).toInt() and 0xFF, u.get(GRENADES + 3).toInt() and 0xFF,
-                          u.get(GRENADES).toInt() == 1, if (inHand in 0..3) weapon(u32(u, WEAPONS + inHand * 4)) else null)
+                          u.get(GRENADES).toInt() == 1, held(IN_HAND), held(IN_HAND + 1))
     }
 
     private fun weapon(handle: Long): HaloWeapon? {
         val (w, _) = objectAt(handle, WEAPON_SIZE) ?: return null
         val tag = u32(w, 0)
-        if (tag != weaponTag) {
+        val kind = weapons[tag] ?: run {
             val e = GuestRam.read(entry(tag), 16) ?: return null
             if (e.getInt(0) != WEAPON) return null
             val t = GuestRam.read(phys(u32(e, 8)), 0x2C8) ?: return null
             val m = if (u32(t, 0x2C0) in 1..2) GuestRam.read(phys(u32(t, 0x2C4)), 12) else null
-            weaponCarries = m?.let { u16(it, 8) } ?: 0; weaponRounds = m?.let { u16(it, 10) } ?: 0
-            weaponName = weaponName(t, weaponCarries > 0)
-            weaponTag = tag
+            val carries = m?.let { u16(it, 8) } ?: 0
+            WeaponKind(weaponName(t, carries > 0), carries, m?.let { u16(it, 10) } ?: 0).also { weapons[tag] = it }
         }
-        if (weaponName.isEmpty() && weaponCarries == 0) return null          // bare hands
-        val charge = if (weaponCarries == 0) ((1f - w.getFloat(USED)).coerceIn(0f, 1f) * 100).toInt() else null
-        return HaloWeapon(weaponName, u16(w, LOADED), u16(w, RESERVE), weaponRounds, charge, w.getFloat(HEAT).coerceIn(0f, 1f))
+        if (kind.name.isEmpty() && kind.carries == 0) return null          // bare hands
+        val charge = if (kind.carries == 0) ((1f - w.getFloat(USED)).coerceIn(0f, 1f) * 100).toInt() else null
+        return HaloWeapon(kind.name, u16(w, LOADED), u16(w, RESERVE), kind.rounds, charge, w.getFloat(HEAT).coerceIn(0f, 1f))
     }
-    private var weaponTag = -1L
-    private var weaponName = ""
-    private var weaponCarries = 0
-    private var weaponRounds = 0
+    /** [carries] rounds at most besides the [rounds] in a magazine; 0 for one that runs on a charge. */
+    private class WeaponKind(val name: String, val carries: Int, val rounds: Int)
+    private val weapons = HashMap<Long, WeaponKind>()
 
     /** The game's names are on the disc only; these numbers in a weapon's tag tell it, in every level. */
     private fun weaponName(t: ByteBuffer, rounds: Boolean): String = when (t.getInt(0xB4) * 100 + t.getInt(0x104)) {
@@ -321,6 +345,45 @@ internal class Halo2Live : HaloSource {
         return out
     }
 
+    /** Lifts and the like around the player: machines with a floor to stand on. */
+    private fun movers(me: FloatArray): List<HaloMover> {
+        val h = GuestRam.read(objects, HEADER) ?: return emptyList()
+        val n = u32(h, 0x20).toInt().coerceIn(0, 4096)
+        val table = GuestRam.read(phys(u32(h, 0x44)), n * 12) ?: return emptyList()
+        val out = ArrayList<HaloMover>()
+        for (i in 0 until n) {
+            if (u16(table, i * 12) == 0 || table.get(i * 12 + 3).toInt() != MACHINE) continue
+            val addr = phys(u32(table, i * 12 + 8))
+            val o = GuestRam.read(addr, PLACES + 4) ?: continue
+            if ((0..2).any { !(abs(o.getFloat(POSITION + 4 * it) - me[it]) < MOVER_RANGE) }) continue
+            val size = u16(o, PLACES); val at = addr + u16(o, PLACES + 2)
+            for ((part, shape) in shapes(u32(o, 0), at, size)) {
+                val place = GuestRam.read(at + part * HaloMover.PLACE, HaloMover.PLACE)?.let { HaloMover.place(it) } ?: continue
+                out += HaloMover(shape, at + part * HaloMover.PLACE, place, u16(o, ROOM).let { if (it == 0xFFFF) -1 else it })
+            }
+        }
+        return out
+    }
+
+    /** By a machine's tag: its parts' numbers and shapes; none for a door or a switch. */
+    private val shapes = HashMap<Long, List<Pair<Int, HaloShape>>>()
+    private fun shapes(tag: Long, places: Long, size: Int) = shapes.getOrPut(tag) {
+        fun data(id: Long): ByteBuffer? {
+            if (id == NONE) return null
+            val e = GuestRam.read(entry(id), 16)?.takeIf { u32(it, 4) == id && u32(it, 8) != 0L } ?: return null
+            return GuestRam.read(phys(u32(e, 8)), e.getInt(12).coerceIn(0, 4 shl 20))
+        }
+        fun address(id: Long) = GuestRam.read(entry(id), 16)?.let { u32(it, 8) } ?: 0L
+        try {
+            val collision = data(tag)?.let { data(u32(it, 0x38)) }?.let { u32(it, 0xC) } ?: NONE
+            val b = data(collision)
+            if (b == null) emptyList() else Halo2Shapes(b, address(collision)).build { part ->
+                if ((part + 1) * HaloMover.PLACE > size) null
+                else GuestRam.read(places + part * HaloMover.PLACE, HaloMover.PLACE)?.let { HaloMover.place(it) }
+            }
+        } catch (e: IndexOutOfBoundsException) { emptyList() }
+    }
+
     private val turrets = HashMap<Long, Boolean>()
     /** Bolted down: a gun to use, not a vehicle to find. */
     private fun turret(tag: Long): Boolean = turrets.getOrPut(tag) {
@@ -371,6 +434,9 @@ internal class Halo2Live : HaloSource {
         const val ATTACHED = 0x14; const val ROOM = 0x2C
         const val POSITION = 0x64; const val FORWARD = 0x70; const val UP = 0x7C; const val AIM = 0x150
         const val HEAD = AIM + 12
+        const val PLACES = 0x114; const val MACHINE = 7
+        /** How far off they are shown, each way: as vehicles are. */
+        const val MOVER_RANGE = HaloLive.VEHICLE_RANGE
         const val VELOCITY = 0x88; const val HEALTH = 0xEC; const val TEAM = 0x138
         const val IN_HAND = 0x212; const val WEAPONS = 0x218; const val GRENADES = 0x23C; const val UNIT = 0x240
         const val HEAT = 0x180; const val USED = 0x184; const val RESERVE = 0x22A; const val LOADED = 0x22C
@@ -459,10 +525,10 @@ private class Halo2Geometry(private val ref: HaloSectionRef) {
         leaves = IntArray(b.getInt(SBSP + 44)) { b.getShort(l + it * 8).toInt() }
         rooms = b.getInt(SBSP + 156)
         if (rooms !in 1..0x7FFF) return null
-        world = Bsp(at(SBSP + 20))
+        world = Bsp(b, at(SBSP + 20), ref.loadAddress)
         put(world, null)
         val s = at(SBSP + 312)
-        val shapes = Array(b.getInt(SBSP + 312)) { Bsp(s + it * 200 + 112) }
+        val shapes = Array(b.getInt(SBSP + 312)) { Bsp(b, s + it * 200 + 112, ref.loadAddress) }
         val p = at(SBSP + 320)
         for (i in 0 until b.getInt(SBSP + 320)) {
             val shape = shapes.getOrNull(b.getShort(p + i * 88 + 52).toInt()) ?: continue
@@ -500,45 +566,6 @@ private class Halo2Geometry(private val ref: HaloSectionRef) {
             if (under != over && under !in below[over]) below[over] += under
         }
         return below
-    }
-
-    private inner class Bsp(o: Int) {
-        private val start = IntArray(8) { at(o + it * 8) }
-        val nodes = b.getInt(o); val surfaces = b.getInt(o + 40); val edges = b.getInt(o + 48); val verts = b.getInt(o + 56)
-
-        fun plane(i: Int, k: Int) = b.getFloat(start[1] + i * 16 + k * 4)
-        fun normal(s: Int): FloatArray {
-            val p = u16(b, start[5] + s * 8); val sign = if (p and 0x8000 != 0) -1f else 1f
-            return FloatArray(3) { sign * plane(p and 0x7FFF, it) }
-        }
-        /** The surface's collision material; -1: nothing there. */
-        fun material(s: Int) = b.getShort(start[5] + s * 8 + 6).toInt()
-        fun vert(i: Int, k: Int) = b.getFloat(start[7] + i * 16 + k * 4)
-        /** Edge [e]: its two vertices, the next edge for the left and right faces, and those faces. */
-        fun edge(e: Int, k: Int) = u16(b, start[6] + e * 12 + k * 2)
-
-        /** The face's corners into [out]; how many. */
-        fun loop(s: Int, out: IntArray): Int {
-            val first = u16(b, start[5] + s * 8 + 2)
-            var e = first; var n = 0
-            while (n < out.size) {
-                if (edge(e, 4) == s) { out[n++] = edge(e, 0); e = edge(e, 2) } else { out[n++] = edge(e, 1); e = edge(e, 3) }
-                if (e == first) break
-            }
-            return n
-        }
-
-        private fun child(o: Int) = u16(b, o) or ((b.get(o + 2).toInt() and 0xFF) shl 16)
-        /** The leaf a point is in, or -1. */
-        fun leaf(x: Float, y: Float, z: Float): Int {
-            var n = 0
-            repeat(4096) {
-                if (n and 0x800000 != 0) return if (n == 0xFFFFFF) -1 else n and 0x7FFFFF
-                val o = start[0] + n * 8; val p = u16(b, o)
-                n = child(o + if (plane(p, 0) * x + plane(p, 1) * y + plane(p, 2) * z - plane(p, 3) >= 0) 5 else 2)
-            }
-            return -1
-        }
     }
 
     /** The room at a point, or just in front of a face there. */
@@ -603,20 +630,6 @@ private class Halo2Geometry(private val ref: HaloSectionRef) {
         }
     }
 
-    private class Ints {
-        private var a = IntArray(4096); var size = 0; private set
-        fun add(v: Int) { if (size == a.size) a = a.copyOf(size * 2); a[size++] = v }
-        operator fun get(i: Int) = a[i]
-        fun toArray(): IntArray = a.copyOf(size)
-    }
-
-    private class Floats {
-        private var a = FloatArray(4096); var size = 0; private set
-        fun add(v: Float) { if (size == a.size) a = a.copyOf(size * 2); a[size++] = v }
-        operator fun get(i: Int) = a[i]
-        fun toArray(): FloatArray = a.copyOf(size)
-    }
-
     private companion object {
         /** The section tag's data starts this far into its block. */
         const val SBSP = 16
@@ -643,4 +656,124 @@ private class Halo2Geometry(private val ref: HaloSectionRef) {
             else -> HaloSection.OTHER
         }
     }
+}
+
+/** A collision BSP at [o] in [b], whose addresses count from [base]. */
+private class Bsp(private val b: ByteBuffer, o: Int, base: Long) {
+    private val start = IntArray(8) { (u32(b, o + it * 8 + 4) - base).toInt() }
+    val nodes = b.getInt(o); val surfaces = b.getInt(o + 40); val edges = b.getInt(o + 48); val verts = b.getInt(o + 56)
+
+    fun plane(i: Int, k: Int) = b.getFloat(start[1] + i * 16 + k * 4)
+    fun normal(s: Int): FloatArray {
+        val p = u16(b, start[5] + s * 8); val sign = if (p and 0x8000 != 0) -1f else 1f
+        return FloatArray(3) { sign * plane(p and 0x7FFF, it) }
+    }
+    /** The surface's collision material; -1: nothing there. */
+    fun material(s: Int) = b.getShort(start[5] + s * 8 + 6).toInt()
+    fun vert(i: Int, k: Int) = b.getFloat(start[7] + i * 16 + k * 4)
+    /** Edge [e]: its two vertices, the next edge for the left and right faces, and those faces. */
+    fun edge(e: Int, k: Int) = u16(b, start[6] + e * 12 + k * 2)
+
+    /** The face's corners into [out]; how many. */
+    fun loop(s: Int, out: IntArray): Int {
+        val first = u16(b, start[5] + s * 8 + 2)
+        var e = first; var n = 0
+        while (n < out.size) {
+            if (edge(e, 4) == s) { out[n++] = edge(e, 0); e = edge(e, 2) } else { out[n++] = edge(e, 1); e = edge(e, 3) }
+            if (e == first) break
+        }
+        return n
+    }
+
+    private fun child(o: Int) = u16(b, o) or ((b.get(o + 2).toInt() and 0xFF) shl 16)
+    /** The leaf a point is in, or -1. */
+    fun leaf(x: Float, y: Float, z: Float): Int {
+        var n = 0
+        repeat(4096) {
+            if (n and 0x800000 != 0) return if (n == 0xFFFFFF) -1 else n and 0x7FFFFF
+            val o = start[0] + n * 8; val p = u16(b, o)
+            n = child(o + if (plane(p, 0) * x + plane(p, 1) * y + plane(p, 2) * z - plane(p, 3) >= 0) 5 else 2)
+        }
+        return -1
+    }
+}
+
+/** The shapes of a machine worth showing on the map, from its collision model [b], at [base]. */
+private class Halo2Shapes(private val b: ByteBuffer, private val base: Long) {
+    private fun at(o: Int): Int = (u32(b, o + 4) - base).toInt()
+
+    /** [place]: where a part is, for which way up it stands. */
+    fun build(place: (Int) -> FloatArray?): List<Pair<Int, HaloShape>> {
+        val out = ArrayList<Pair<Int, HaloShape>>()
+        val regions = at(0x1C)
+        for (r in 0 until b.getInt(0x1C).coerceIn(0, 16)) {
+            val o = regions + r * 12
+            if (b.getInt(o + 4) < 1) continue
+            val first = at(o + 4)                            // whole; the others are damaged ones
+            val parts = at(first + 4)
+            for (i in 0 until b.getInt(first + 4).coerceIn(0, 64)) {
+                val part = b.getShort(parts + i * 68).toInt()
+                val m = Bsp(b, parts + i * 68 + 4, base)
+                val turn = place(part) ?: continue
+                /* Something huge is scenery that moves (Cairo's gun): no map of it. */
+                if (m.verts == 0 || (0 until m.verts).run { maxOf { m.vert(it, 2) } - minOf { m.vert(it, 2) } } > TALLEST) return emptyList()
+                shape(m, turn)?.let { out += part to it }
+            }
+        }
+        return out
+    }
+
+    private fun shape(m: Bsp, turn: FloatArray): HaloShape? {
+        val lines = Ints(); val walls = Ints(); val floors = Ints(); val loop = IntArray(64)
+        val normals = Array(m.surfaces) { m.normal(it) }
+        val up = FloatArray(m.surfaces) { s -> (0..2).map { normals[s][it] * turn[3 + 3 * it] }.sum() }
+        fun there(s: Int) = s < m.surfaces && m.material(s) >= 0
+        val area = HashMap<Int, Float>()                     // of floor, by height
+        for (s in 0 until m.surfaces) {
+            if (!there(s) || up[s] < CEILING) continue
+            val n = m.loop(s, loop)
+            for (k in 1 until n - 1) {
+                val list = if (up[s] > FLOOR) floors else walls
+                list.add(loop[0]); list.add(loop[k]); list.add(loop[k + 1])
+                if (up[s] <= FLOOR) continue
+                fun d(i: Int, a: Int) = m.vert(loop[i], a) - m.vert(loop[0], a)
+                val x = d(k, 1) * d(k + 1, 2) - d(k, 2) * d(k + 1, 1)
+                val y = d(k, 2) * d(k + 1, 0) - d(k, 0) * d(k + 1, 2)
+                val z = d(k, 0) * d(k + 1, 1) - d(k, 1) * d(k + 1, 0)
+                area.merge((m.vert(loop[0], 2) * 4).roundToInt(), sqrt(x * x + y * y + z * z) / 2, Float::plus)
+            }
+        }
+        val main = area.maxByOrNull { it.value } ?: return null
+        if (area.values.sum() < SMALLEST) return null
+        for (e in 0 until m.edges) {
+            val l = m.edge(e, 4); val r = m.edge(e, 5)
+            if (!there(l) && !there(r)) continue
+            if ((!there(l) || up[l] < CEILING) && (!there(r) || up[r] < CEILING)) continue
+            if (there(l) && there(r) && (0..2).map { normals[l][it] * normals[r][it] }.sum() > FLAT) continue
+            lines.add(m.edge(e, 0)); lines.add(m.edge(e, 1))
+        }
+        return HaloShape(FloatArray(m.verts * 3) { m.vert(it / 3, it % 3) }, lines.toArray(), walls.toArray(), floors.toArray(), main.key / 4f)
+    }
+
+    private companion object {
+        /** Square world units of floor from which it is something to stand on: 2 m by 9 m, or so. */
+        const val SMALLEST = 2f
+        const val TALLEST = 15f
+        /** As the section's faces and edges are chosen (HaloCompanion.buildScene): no ceilings, no edges under 30 degrees. */
+        const val CEILING = -0.7f; const val FLOOR = 0.7f; const val FLAT = 0.866f
+    }
+}
+
+internal class Ints {
+    private var a = IntArray(4096); var size = 0; private set
+    fun add(v: Int) { if (size == a.size) a = a.copyOf(size * 2); a[size++] = v }
+    operator fun get(i: Int) = a[i]
+    fun toArray(): IntArray = a.copyOf(size)
+}
+
+internal class Floats {
+    private var a = FloatArray(4096); var size = 0; private set
+    fun add(v: Float) { if (size == a.size) a = a.copyOf(size * 2); a[size++] = v }
+    operator fun get(i: Int) = a[i]
+    fun toArray(): FloatArray = a.copyOf(size)
 }

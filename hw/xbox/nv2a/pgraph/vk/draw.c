@@ -479,6 +479,8 @@ static void finalize_render_passes(PGRAPHVkState *r)
     r->render_passes = NULL;
 }
 
+enum { OLD_MAX_DESCRIPTOR_SETS = 1024 }; /* with early submits off */
+
 void pgraph_vk_init_pipelines(PGRAPHState *pg)
 {
     PGRAPHVkState *r = pg->vk_renderer_state;
@@ -490,8 +492,11 @@ void pgraph_vk_init_pipelines(PGRAPHState *pg)
     VkSemaphoreCreateInfo semaphore_info = {
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO
     };
-    VK_CHECK(vkCreateSemaphore(r->device, &semaphore_info, NULL,
-                               &r->command_buffer_semaphore));
+    for (int i = 0; i < MAX_BATCH_SUBMITS; i++) {
+        VK_CHECK(vkCreateSemaphore(r->device, &semaphore_info, NULL,
+                                   &r->command_buffer_semaphores[i]));
+    }
+    r->max_descriptor_sets = OLD_MAX_DESCRIPTOR_SETS;
 
     VkFenceCreateInfo fence_info = {
         .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
@@ -512,7 +517,9 @@ void pgraph_vk_finalize_pipelines(PGRAPHState *pg)
     finalize_render_passes(r);
 
     vkDestroyFence(r->device, r->command_buffer_fence, NULL);
-    vkDestroySemaphore(r->device, r->command_buffer_semaphore, NULL);
+    for (int i = 0; i < MAX_BATCH_SUBMITS; i++) {
+        vkDestroySemaphore(r->device, r->command_buffer_semaphores[i], NULL);
+    }
 }
 
 static void init_render_pass_state(PGRAPHState *pg, RenderPassState *state)
@@ -1837,11 +1844,18 @@ static void sync_staging_buffer(PGRAPHState *pg, VkCommandBuffer cmd,
     StorageBuffer *b_src = &r->storage_buffers[index_src];
     StorageBuffer *b_dst = &r->storage_buffers[index_dst];
 
-    if (!b_src->buffer_offset) {
+    /* Only what is new: submits before this one may be reading the rest. */
+    VkDeviceSize start = b_src->synced_offset;
+    VkDeviceSize size = b_src->buffer_offset - start;
+    if (!size) {
         return;
     }
 
-    VkBufferCopy copy_region = { .size = b_src->buffer_offset };
+    VkBufferCopy copy_region = {
+        .srcOffset = start,
+        .dstOffset = start,
+        .size = size,
+    };
     vkCmdCopyBuffer(cmd, b_src->buffer, b_dst->buffer, 1, &copy_region);
 
     VkAccessFlags dst_access_mask;
@@ -1872,12 +1886,13 @@ static void sync_staging_buffer(PGRAPHState *pg, VkCommandBuffer cmd,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .buffer = b_dst->buffer,
-        .size = b_src->buffer_offset
+        .offset = start,
+        .size = size,
     };
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, dst_stage_mask, 0,
                          0, NULL, 1, &barrier, 0, NULL);
 
-    b_src->buffer_offset = 0;
+    b_src->synced_offset = b_src->buffer_offset;
 }
 
 static void flush_memory_buffer(PGRAPHState *pg, VkCommandBuffer cmd)
@@ -1957,6 +1972,62 @@ const enum NV2A_PROF_COUNTERS_ENUM finish_reason_to_counter_enum[] = {
     [VK_FINISH_REASON_STALLED] = NV2A_PROF_FINISH_STALLED,
 };
 
+/* Hands what is recorded to the GPU, after the data it reads; fence may be
+ * null.  Nothing is waited for or freed. */
+static void submit_recorded(PGRAPHState *pg, VkFence fence)
+{
+    PGRAPHVkState *r = pg->vk_renderer_state;
+    VkSemaphore *semaphore = &r->command_buffer_semaphores[r->batch_submit];
+
+    end_render_pass(r);
+    VK_CHECK(vkEndCommandBuffer(r->command_buffer));
+
+    VkCommandBuffer cmd = pgraph_vk_begin_single_time_commands(pg); // FIXME: Cleanup
+    sync_staging_buffer(pg, cmd, BUFFER_INDEX_STAGING, BUFFER_INDEX);
+    sync_staging_buffer(pg, cmd, BUFFER_VERTEX_INLINE_STAGING,
+                        BUFFER_VERTEX_INLINE);
+    sync_staging_buffer(pg, cmd, BUFFER_UNIFORM_STAGING, BUFFER_UNIFORM);
+    flush_memory_buffer(pg, cmd);
+    VK_CHECK(vkEndCommandBuffer(r->aux_command_buffer));
+    r->in_aux_command_buffer = false;
+
+    VkCommandBuffer before[] = { r->aux_command_buffer,
+                                 r->upload_command_buffer };
+    int num_before = r->in_upload_command_buffer ? 2 : 1;
+    if (r->in_upload_command_buffer) {
+        VK_CHECK(vkEndCommandBuffer(r->upload_command_buffer));
+        r->in_upload_command_buffer = false;
+    }
+
+    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkSubmitInfo submit_infos[] = {
+        {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = num_before,
+            .pCommandBuffers = before,
+            .signalSemaphoreCount = 1,
+            .pSignalSemaphores = semaphore,
+        },
+        {
+
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &r->command_buffer,
+            .waitSemaphoreCount = 1,
+            .pWaitSemaphores = semaphore,
+            .pWaitDstStageMask = &wait_stage,
+        }
+    };
+    nv2a_profile_inc_counter(NV2A_PROF_QUEUE_SUBMIT);
+    VK_CHECK(vkQueueSubmit(r->queue, ARRAY_SIZE(submit_infos), submit_infos,
+                           fence));
+    r->draws_since_submit = 0;
+}
+
+extern int g_vk_early_submit;
+/* debug.xemu.queue_uploads (vk/texture.c reads it): see begin_upload(). */
+int g_vk_queue_uploads = 1;
+
 void pgraph_vk_finish(PGRAPHState *pg, FinishReason finish_reason)
 {
     PGRAPHVkState *r = pg->vk_renderer_state;
@@ -1967,44 +2038,8 @@ void pgraph_vk_finish(PGRAPHState *pg, FinishReason finish_reason)
     if (r->in_command_buffer) {
         nv2a_profile_inc_counter(finish_reason_to_counter_enum[finish_reason]);
 
-        if (r->in_render_pass) {
-            end_render_pass(r);
-        }
-        VK_CHECK(vkEndCommandBuffer(r->command_buffer));
-
-        VkCommandBuffer cmd = pgraph_vk_begin_single_time_commands(pg); // FIXME: Cleanup
-        sync_staging_buffer(pg, cmd, BUFFER_INDEX_STAGING, BUFFER_INDEX);
-        sync_staging_buffer(pg, cmd, BUFFER_VERTEX_INLINE_STAGING,
-                                BUFFER_VERTEX_INLINE);
-        sync_staging_buffer(pg, cmd, BUFFER_UNIFORM_STAGING, BUFFER_UNIFORM);
-        bitmap_clear(r->uploaded_bitmap, 0, r->bitmap_size);
-        flush_memory_buffer(pg, cmd);
-        VK_CHECK(vkEndCommandBuffer(r->aux_command_buffer));
-        r->in_aux_command_buffer = false;
-
-        VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-        VkSubmitInfo submit_infos[] = {
-            {
-                .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                .commandBufferCount = 1,
-                .pCommandBuffers = &r->aux_command_buffer,
-                .signalSemaphoreCount = 1,
-                .pSignalSemaphores = &r->command_buffer_semaphore,
-            },
-            {
-
-                .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                .commandBufferCount = 1,
-                .pCommandBuffers = &r->command_buffer,
-                .waitSemaphoreCount = 1,
-                .pWaitSemaphores = &r->command_buffer_semaphore,
-                .pWaitDstStageMask = &wait_stage,
-            }
-        };
-        nv2a_profile_inc_counter(NV2A_PROF_QUEUE_SUBMIT);
         vkResetFences(r->device, 1, &r->command_buffer_fence);
-        VK_CHECK(vkQueueSubmit(r->queue, ARRAY_SIZE(submit_infos), submit_infos,
-                               r->command_buffer_fence));
+        submit_recorded(pg, r->command_buffer_fence);
         r->submit_count += 1;
 
         bool check_budget = false;
@@ -2029,6 +2064,22 @@ void pgraph_vk_finish(PGRAPHState *pg, FinishReason finish_reason)
                 (int)(qemu_clock_get_us(QEMU_CLOCK_REALTIME) - fw0);
         }
 
+        /* The fence came after every submit of the batch: all is free. */
+        pgraph_vk_use_command_buffers(r, 0);
+        const int staging[] = { BUFFER_INDEX_STAGING,
+                                BUFFER_VERTEX_INLINE_STAGING,
+                                BUFFER_UNIFORM_STAGING,
+                                BUFFER_TEXTURE_STAGING };
+        for (int i = 0; i < ARRAY_SIZE(staging); i++) {
+            r->storage_buffers[staging[i]].buffer_offset = 0;
+            r->storage_buffers[staging[i]].synced_offset = 0;
+        }
+        bitmap_clear(r->uploaded_bitmap, 0, r->bitmap_size);
+        pgraph_vk_reset_vertex_shadow(r);
+        r->max_descriptor_sets = g_vk_early_submit ?
+                                     ARRAY_SIZE(r->descriptor_sets) :
+                                     OLD_MAX_DESCRIPTOR_SETS;
+        r->queue_uploads = g_vk_queue_uploads;
         r->descriptor_set_index = 0;
         r->in_command_buffer = false;
         destroy_framebuffers(pg);
@@ -2059,6 +2110,54 @@ void pgraph_vk_begin_command_buffer(PGRAPHState *pg)
                         r->max_queries_in_flight);
     r->command_buffer_start_time = pg->draw_time;
     r->in_command_buffer = true;
+}
+
+/* debug.xemu.early_submit (vk/texture.c reads it): draws, 0 for off. */
+int g_vk_early_submit = 256;
+
+/*
+ * Lets the GPU start on what is recorded so far while the rest of the frame
+ * is.  Submitting only at the end adds the two times up, and running out of
+ * descriptor sets halfway meant waiting as well (MGS2, FINDINGS DN and DO).
+ *
+ * The batch goes on, as does everything that is per batch: nothing the GPU may
+ * be reading is reused, and all of it is freed by the pgraph_vk_finish() that
+ * ends the batch.  So in_command_buffer, submit_count and
+ * command_buffer_start_time still say what is in use, and are left alone.
+ */
+static void submit_early(PGRAPHState *pg)
+{
+    PGRAPHVkState *r = pg->vk_renderer_state;
+
+    submit_recorded(pg, VK_NULL_HANDLE);
+    pgraph_vk_use_command_buffers(r, r->batch_submit + 1);
+
+    VkCommandBufferBeginInfo begin_info = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    VK_CHECK(vkBeginCommandBuffer(r->command_buffer, &begin_info));
+}
+
+/* For the draw about to be recorded.  An early submit goes between render
+ * passes, as splitting one makes the GPU store and load its surfaces again,
+ * unless none has ended for long. */
+static void next_draw_descriptor_sets(PGRAPHState *pg)
+{
+    PGRAPHVkState *r = pg->vk_renderer_state;
+    int after = g_vk_early_submit;
+
+    if (after && r->in_command_buffer) {
+        if (r->num_queries_in_flight >= r->max_queries_in_flight - 1) {
+            pgraph_vk_finish(pg, VK_FINISH_REASON_NEED_BUFFER_SPACE);
+        } else if (r->draws_since_submit >=
+                       (r->in_render_pass ? 3 * after : after) &&
+                   r->batch_submit < MAX_BATCH_SUBMITS - 1) {
+            submit_early(pg);
+        }
+        r->draws_since_submit++;
+    }
+    pgraph_vk_update_descriptor_sets(pg);
 }
 
 // FIXME: Refactor below
@@ -2119,6 +2218,36 @@ void pgraph_vk_end_nondraw_commands(PGRAPHState *pg, VkCommandBuffer cmd)
 static MemorySyncRequirement vertex_ram_in_use[16];
 static int num_vertex_ram_in_use;
 
+/* The same draw's ranges with where to read each, for bind_vertex_buffer(). */
+static hwaddr vertex_ram_shift[16];
+static int num_vertex_ram_ranges;
+static unsigned int vertex_ram_resolved_at;     /* vertex_shadow_resets */
+static void resolve_vertex_ram(PGRAPHState *pg);
+
+/* debug.xemu.vtx_shadow (vk/texture.c reads it), and its counters. */
+int g_vk_vtx_shadow = 1;
+uint64_t g_vk_vtx_redirects, g_vk_vtx_redirect_bytes, g_vk_vtx_shadow_full;
+
+/*
+ * The queued draws are being submitted and waited for: what they read is free
+ * again.  Pages whose latest data is only in the shadow area are copied back
+ * in place when a draw next needs them.
+ */
+void pgraph_vk_reset_vertex_shadow(PGRAPHVkState *r)
+{
+    if (!r->vertex_shadow_used) {
+        return;
+    }
+    for (size_t i = 0; i < r->bitmap_size; i++) {
+        if (r->vertex_shadow_pages[i]) {
+            r->vertex_shadow_pages[i] = 0;
+            set_bit(i, r->vertex_stale_bitmap);
+        }
+    }
+    r->vertex_shadow_used = 0;
+    r->vertex_shadow_resets++;
+}
+
 static void mark_vertex_ram_in_use(PGRAPHState *pg)
 {
     PGRAPHVkState *r = pg->vk_renderer_state;
@@ -2171,12 +2300,17 @@ static bool begin_pre_draw(PGRAPHState *pg)
         r->framebuffer_dirty = false;
     }
     if (!pg->clearing) {
-        pgraph_vk_update_descriptor_sets(pg);
+        next_draw_descriptor_sets(pg);
     }
     if (r->framebuffer_index == 0) {
         create_frame_buffer(pg);
     }
 
+    /* A submit above also freed the shadow data this draw was to read. */
+    if (num_vertex_ram_in_use &&
+        vertex_ram_resolved_at != r->vertex_shadow_resets) {
+        resolve_vertex_ram(pg);
+    }
     pgraph_vk_ensure_command_buffer(pg);
     /* After any submit above, so the marks belong to this command buffer. */
     mark_vertex_ram_in_use(pg);
@@ -2411,10 +2545,118 @@ static int compare_memory_sync_requirement_by_addr(const void *p1,
     return 0;
 }
 
-static void sync_vertex_ram_buffer(PGRAPHState *pg)
+/*
+ * Brings one page-aligned range of vertex data up to date for the next draw,
+ * and sets *shift to what to add to its addresses in BUFFER_VERTEX_RAM.
+ *
+ * Queued draws may still have to read the range's old contents.  Submitting
+ * them and waiting for the GPU before overwriting it is what this did for
+ * every such write: MGS2 rewrites small vertex areas 20-40 times a frame, and
+ * the waits alone took 25-40 ms of it.  The new data goes to a free place
+ * after guest memory in the same buffer instead, and is read from there until
+ * the next submit.
+ *
+ * Returns false if it had to submit; the draw's other ranges may then have
+ * lost their place, and all are to be resolved again.
+ */
+static bool resolve_vertex_ram_range(PGRAPHState *pg, hwaddr addr, hwaddr size,
+                                     hwaddr *shift)
 {
     NV2AState *d = container_of(pg, NV2AState, pgraph);
     PGRAPHVkState *r = pg->vk_renderer_state;
+    size_t first = addr / TARGET_PAGE_SIZE, count = size / TARGET_PAGE_SIZE;
+    size_t end = first + count;
+
+    *shift = 0;
+    bool dirty = memory_region_test_and_clear_dirty(d->vram, addr, size,
+                                                    DIRTY_MEMORY_NV2A);
+    if (dirty || find_next_bit(r->vertex_stale_bitmap, end, first) < end) {
+        unsigned int resets = r->vertex_shadow_resets;
+        pgraph_vk_download_surfaces_in_range_if_dirty(pg, addr, size);
+        if (!g_vk_vtx_shadow ||
+            find_next_bit(r->uploaded_bitmap, end, first) >= end) {
+            pgraph_vk_update_vertex_ram_buffer(pg, addr, d->vram_ptr + addr,
+                                               size);
+            return resets == r->vertex_shadow_resets;
+        }
+        if (resets != r->vertex_shadow_resets) {
+            bitmap_set(r->vertex_stale_bitmap, first, count);
+            return false;
+        }
+    } else {
+        uint32_t page = r->vertex_shadow_pages[first];
+        size_t i = 1;
+        while (i < count && r->vertex_shadow_pages[first + i] ==
+                                (page ? page + i : 0)) {
+            i++;
+        }
+        if (i == count) {
+            *shift = page ? (hwaddr)(page - first) * TARGET_PAGE_SIZE : 0;
+            return true;
+        }
+        /* In pieces: some of it redirected, by draws reading other ranges. */
+    }
+
+    if ((r->vertex_shadow_used + count) * TARGET_PAGE_SIZE >
+        VERTEX_SHADOW_SIZE) {
+        g_vk_vtx_shadow_full++;
+        bitmap_set(r->vertex_stale_bitmap, first, count);
+        pgraph_vk_finish(pg, VK_FINISH_REASON_VERTEX_BUFFER_DIRTY);
+        /* With nothing queued (a skipped draw) that did not free them. */
+        bitmap_clear(r->uploaded_bitmap, 0, r->bitmap_size);
+        pgraph_vk_reset_vertex_shadow(r);
+        return false;
+    }
+
+    size_t page = r->bitmap_size + r->vertex_shadow_used;
+    r->vertex_shadow_used += count;
+    memcpy(r->storage_buffers[BUFFER_VERTEX_RAM].mapped +
+               page * TARGET_PAGE_SIZE,
+           d->vram_ptr + addr, size);
+    for (size_t i = 0; i < count; i++) {
+        r->vertex_shadow_pages[first + i] = page + i;
+    }
+    bitmap_set(r->uploaded_bitmap, first, count);
+    bitmap_clear(r->vertex_stale_bitmap, first, count);
+    nv2a_profile_inc_counter(NV2A_PROF_GEOM_BUFFER_UPDATE_1);
+    g_vk_vtx_redirects++;
+    g_vk_vtx_redirect_bytes += size;
+    *shift = (hwaddr)(page - first) * TARGET_PAGE_SIZE;
+    return true;
+}
+
+static void resolve_vertex_ram(PGRAPHState *pg)
+{
+    PGRAPHVkState *r = pg->vk_renderer_state;
+
+    for (int i = 0; i < num_vertex_ram_ranges; i++) {
+        if (!resolve_vertex_ram_range(pg, vertex_ram_in_use[i].addr,
+                                      vertex_ram_in_use[i].size,
+                                      &vertex_ram_shift[i])) {
+            i = -1;
+        }
+    }
+    vertex_ram_resolved_at = r->vertex_shadow_resets;
+}
+
+static hwaddr vertex_attribute_shift(PGRAPHVkState *r, int attr_idx)
+{
+    hwaddr start = r->vertex_attribute_starts[attr_idx];
+
+    for (int i = 0; i < num_vertex_ram_ranges; i++) {
+        if (start >= vertex_ram_in_use[i].addr &&
+            start < vertex_ram_in_use[i].addr + vertex_ram_in_use[i].size) {
+            return vertex_ram_shift[i];
+        }
+    }
+    return 0;
+}
+
+static void sync_vertex_ram_buffer(PGRAPHState *pg)
+{
+    PGRAPHVkState *r = pg->vk_renderer_state;
+
+    num_vertex_ram_ranges = 0;
 
     if (r->num_vertex_ram_buffer_syncs == 0) {
         return;
@@ -2475,22 +2717,10 @@ static void sync_vertex_ram_buffer(PGRAPHState *pg)
         NV2A_VK_DPRINTF("Reduced to %d sync checks", num_syncs);
     }
 
-    for (int i = 0; i < num_syncs; i++) {
-        hwaddr addr = merged[i].addr;
-        VkDeviceSize size = merged[i].size;
-
-        NV2A_VK_DPRINTF("- %d: %08"HWADDR_PRIx" %zd bytes", i, addr, size);
-
-        if (memory_region_test_and_clear_dirty(d->vram, addr, size,
-                                               DIRTY_MEMORY_NV2A)) {
-            NV2A_VK_DPRINTF("Memory dirty. Synchronizing...");
-            pgraph_vk_update_vertex_ram_buffer(pg, addr, d->vram_ptr + addr,
-                                               size);
-        }
-    }
-
-    /* The draw reads these ranges whether or not they were uploaded now. */
+    /* The draw reads these ranges whether or not they are uploaded now. */
     memcpy(vertex_ram_in_use, merged, num_syncs * sizeof(merged[0]));
+    num_vertex_ram_ranges = num_syncs;
+    resolve_vertex_ram(pg);
     num_vertex_ram_in_use = num_syncs;
 
     r->num_vertex_ram_buffer_syncs = 0;
@@ -2510,6 +2740,7 @@ void pgraph_vk_clear_surface(NV2AState *d, uint32_t parameter)
         (parameter & (NV097_CLEAR_SURFACE_Z | NV097_CLEAR_SURFACE_STENCIL));
 
     pg->clearing = true;
+    r->clear_parameter = parameter;
 
     // FIXME: If doing a full surface clear, mark the surface for full clear
     // and we can just do the clear as part of the surface load.
@@ -2521,8 +2752,6 @@ void pgraph_vk_clear_surface(NV2AState *d, uint32_t parameter)
         pg->clearing = false;
         return;
     }
-
-    r->clear_parameter = parameter;
 
     uint32_t clearrectx = pgraph_reg_r(pg, NV_PGRAPH_CLEARRECTX);
     uint32_t clearrecty = pgraph_reg_r(pg, NV_PGRAPH_CLEARRECTY);
@@ -2675,6 +2904,9 @@ static void bind_vertex_buffer(PGRAPHState *pg, uint16_t inline_map,
                                                           BUFFER_VERTEX_RAM;
         buffers[i] = r->storage_buffers[buffer_idx].buffer;
         offsets[i] = offset + r->vertex_attribute_offsets[attr_idx];
+        if (buffer_idx == BUFFER_VERTEX_RAM) {
+            offsets[i] += vertex_attribute_shift(r, attr_idx);
+        }
     }
 
     vkCmdBindVertexBuffers(r->command_buffer, 0,

@@ -44,8 +44,11 @@
 #endif
 #include "trace.h"
 
-int g_xbox_tb_overlap_test;          /* debug.xemu.tb_overlap=1 enables */
+int g_xbox_tb_overlap_test = 1;      /* debug.xemu.tb_overlap=0 disables */
 unsigned long long xemu_tb_skipped_inval;
+unsigned long long xemu_tb_skipped_store;    /* ...without looking at any TB */
+int g_xemu_tb_drop = 1;              /* debug.xemu.tb_drop=0 disables */
+unsigned long long xemu_tb_page_drops;       /* drop_page_with_data() */
 
 /*
  * A store that invalidates the running TB normally abandons it and re-runs the
@@ -213,13 +216,27 @@ struct PageDesc {
     QemuSpin lock;
     /* list of TBs intersecting this ram page */
     uintptr_t first_tb;
+    /*
+     * Which 64-byte pieces of the page its TBs cover; may include pieces that
+     * only TBs since removed did.  Lets a store to data that shares the page
+     * with code return at once (tb_invalidate_phys_range_fast()).
+     */
+    uint64_t code_mask;
+    unsigned skipped_stores;    /* stores that missed code_mask, see below */
 };
+
+/* Bits for bytes [first, last] of a page. */
+static inline uint64_t page_code_mask(unsigned first, unsigned last)
+{
+    return (UINT64_MAX << (first / 64)) & (UINT64_MAX >> (63 - last / 64));
+}
 
 void page_table_config_init(void)
 {
     uint32_t v_l1_bits;
 
     assert(TARGET_PAGE_BITS);
+    assert(TARGET_PAGE_SIZE <= 64 * 64);     /* PageDesc.code_mask */
     /* The bits remaining after N lower levels of page tables.  */
     v_l1_bits = (L1_MAP_ADDR_SPACE_BITS - TARGET_PAGE_BITS) % V_L2_BITS;
     if (v_l1_bits < V_L1_MIN_BITS) {
@@ -694,6 +711,7 @@ static void tb_remove_all_1(int level, void **lp)
         for (i = 0; i < V_L2_SIZE; ++i) {
             page_lock(&pd[i]);
             pd[i].first_tb = (uintptr_t)NULL;
+            pd[i].code_mask = 0;
             page_unlock(&pd[i]);
         }
     } else {
@@ -727,6 +745,16 @@ static void tb_page_add(PageDesc *p, TranslationBlock *tb, unsigned int n)
     tb->page_next[n] = p->first_tb;
     page_already_protected = p->first_tb != 0;
     p->first_tb = (uintptr_t)tb | n;
+
+    unsigned first = tb_page_addr0(tb) & ~TARGET_PAGE_MASK;
+    unsigned last = first + MAX(tb->size, 1) - 1;
+    if (n) {
+        first = 0;
+        last &= ~TARGET_PAGE_MASK;
+    } else {
+        last = MIN(last, TARGET_PAGE_SIZE - 1);
+    }
+    qatomic_set(&p->code_mask, p->code_mask | page_code_mask(first, last));
 
     /*
      * If some code is already present, then the pages are already
@@ -763,6 +791,9 @@ static void tb_page_remove(PageDesc *pd, TranslationBlock *tb)
     PAGE_FOR_EACH_TB(unused, unused, pd, tb1, n1) {
         if (tb1 == tb) {
             *pprev = tb1->page_next[n1];
+            if (!pd->first_tb) {
+                qatomic_set(&pd->code_mask, 0);
+            }
             return;
         }
         pprev = &tb1->page_next[n1];
@@ -1346,9 +1377,9 @@ tb_invalidate_phys_page_range__locked(CPUState *cpu,
          * 60-150 ms frames.
          *
          * g_xbox_tb_overlap_test restores the upstream behaviour so a store
-         * only invalidates TBs that truly contain the written address.
-         * Switchable because upstream xemu presumably dropped it for a
-         * reason, and that reason is not recorded here.
+         * only invalidates TBs that truly contain the written address (KOTOR:
+         * -17% vCPU, FINDINGS DL).  Switchable because upstream xemu dropped
+         * it (703566ce33) for a reason that is not recorded.
          */
         bool overlaps;
         tb_page_addr_t tb_start, tb_last;
@@ -1440,6 +1471,40 @@ void tb_invalidate_phys_range(CPUState *cpu, tb_page_addr_t start,
 }
 
 /*
+ * Even a store that misses the page's code leaves generated code, ~0.1 us each.
+ * MGS2 makes 51,000 a frame to one page, for the sake of a single block that
+ * hardly runs (FINDINGS DP).  Once the stores have cost about what translating
+ * the page's blocks again would, drop those: stores then run at full speed
+ * until something on the page is executed.
+ */
+#define STORES_PER_TB 1024
+
+static __attribute__((noinline, cold)) void
+drop_page_with_data(CPUState *cpu, PageDesc *p, ram_addr_t start, uintptr_t ra)
+{
+    ram_addr_t first = start & TARGET_PAGE_MASK;
+    ram_addr_t last = start | ~TARGET_PAGE_MASK;
+    struct page_collection *pages = page_collection_lock(first, last);
+    TranslationBlock *tb;
+    PageForEachNext n;
+    TranslationBlock *current = ra ? tcg_tb_lookup(ra) : NULL;
+    bool in_use = false;
+    unsigned tbs = 0;
+
+    PAGE_FOR_EACH_TB(first, last, p, tb, n) {
+        tbs++;
+        in_use |= tb == current;
+    }
+    /* Not under the running block: see g_xemu_smc_self. */
+    if (!in_use && p->skipped_stores / STORES_PER_TB >= tbs) {
+        p->skipped_stores = 0;
+        xemu_tb_page_drops++;
+        tb_invalidate_phys_page_range__locked(cpu, pages, p, first, last, ra);
+    }
+    page_collection_unlock(pages);
+}
+
+/*
  * len must be <= 8 and start must be a multiple of len.
  * Called via softmmu_template.h when code areas are written to with
  * iothread mutex not held.
@@ -1451,6 +1516,22 @@ void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t start,
 
     if (p) {
         ram_addr_t last = start + len - 1;
+
+        /*
+         * KOTOR writes data beside its code ~6,000 times a frame.  A page with
+         * no code left still goes on, to have its slow writes turned off.
+         */
+        uint64_t code = qatomic_read(&p->code_mask);
+        if (g_xbox_tb_overlap_test && code &&
+            !(code & page_code_mask(start & ~TARGET_PAGE_MASK,
+                                    last & ~TARGET_PAGE_MASK))) {
+            xemu_tb_skipped_store++;
+            if (++p->skipped_stores % STORES_PER_TB == 0 && g_xemu_tb_drop) {
+                drop_page_with_data(cpu, p, start, ra);
+            }
+            return;
+        }
+
         struct page_collection *pages = page_collection_lock(start, last);
 
         tb_invalidate_phys_page_range__locked(cpu, pages, p,

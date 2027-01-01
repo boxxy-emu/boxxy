@@ -77,4 +77,13 @@ bool xemu_fast_load(const char *name, const char *dir, bool *handled,
                     Error **errp);
 int xemu_fast_delete(const char *name, const char *dir, Error **errp);
 
+/* The place a load left, kept in memory to go back to (same file). */
+bool xemu_undo_possible(Error **errp);
+bool xemu_undo_capture(Error **errp);
+void xemu_undo_commit(bool loaded);
+bool xemu_undo_load(Error **errp);
+bool xemu_undo_have(void);
+void xemu_undo_drop(void);
+void xemu_undo_clean(void);
+
 #endif

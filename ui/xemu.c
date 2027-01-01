@@ -610,7 +610,7 @@ void xemu_android_frameprof_mark(int starting)
 
 typedef enum {
     MAIN_OP_SAVE, MAIN_OP_SAVE_END, MAIN_OP_LOAD, MAIN_OP_FLUSH, MAIN_OP_DELETE,
-    MAIN_OP_PRUNE
+    MAIN_OP_PRUNE, MAIN_OP_UNDO, MAIN_OP_UNDO_DROP
 } MainThreadOp;
 
 /*
@@ -627,13 +627,42 @@ static const char *state_dir(void)
     return dir;
 }
 
+/* Set when a state is loaded as soon as the console exists: that load looks
+ * after the saves, and putting any back first would be for nothing. */
+bool g_android_resume_launch;
+
+void xemu_android_set_resume_launch(bool resume)
+{
+    g_android_resume_launch = resume;
+}
+
+/* As in xemu_savelib.h, which Meson's compile of this file can't see. */
+typedef enum {
+    SAVELIB_BEFORE_LOAD, SAVELIB_AFTER_LOAD, SAVELIB_START, SAVELIB_AFTER_UNDO
+} SavelibWhen;
+void xemu_savelib(const char *hdd_path, SavelibWhen when);
+
+/* In-game saves outlive a load: xemu_savelib.c.  debug.xemu.savelib=0: off. */
+static void savelib(SavelibWhen when)
+{
+    char v[PROP_VALUE_MAX] = "";
+    if (!(__system_property_get("debug.xemu.savelib", v) > 0 && v[0] == '0')) {
+        xemu_savelib(g_config.sys.files.hdd_path, when);
+    }
+}
+
 static struct {
     MainThreadOp op;
     char         name[64];
     bool         ok;
     bool         written;   /* MAIN_OP_SAVE_END: the state file was written */
+    bool         keep;      /* MAIN_OP_LOAD: so that it can be undone */
     Error       *err;
 } g_main_req;
+
+/* What xemu_undo_load() would do now: 0 nothing, 1 undo a load, 2 take that
+ * undo back. */
+static int g_undo;
 
 static QemuSemaphore g_main_done;
 static QemuMutex     g_main_lock;
@@ -683,19 +712,45 @@ static void main_thread_bh(void *opaque)
         xemu_snapshots_mark_dirty();
         break;
 
+    case MAIN_OP_UNDO:
     case MAIN_OP_LOAD: {
+        bool undo = g_main_req.op == MAIN_OP_UNDO;
         extern bool xemu_load_touched;
         extern void xemu_xboxlive_before_load(void);
         extern void xemu_xboxlive_after_load(void);
         bool was_running = runstate_is_running();
         int64_t lt0 = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
         xemu_load_touched = false;
-        vm_stop(RUN_STATE_RESTORE_VM);
-        if (!was_running) {
+        if (undo && !xemu_undo_have()) {
+            error_setg(&g_main_req.err, "There is no load to undo");
+            break;
+        }
+        bool keep = (undo || g_main_req.keep) && xemu_undo_possible(NULL);
+        if (keep) {
+            /* Save, then load, with one stop: the devices are told of both
+             * (see MAIN_OP_SAVE for why by hand).  Without room to go back to
+             * where we are, the load still goes ahead. */
+            Error *why = NULL;
+            vm_stop(RUN_STATE_SAVE_VM);
+            if (!was_running) {
+                vm_state_notify(false, RUN_STATE_SAVE_VM);
+            }
+            if (!xemu_undo_capture(&why)) {
+                ALOGE("undo: not kept: %s", why ? error_get_pretty(why) : "?");
+                error_free(why);
+            }
             vm_state_notify(false, RUN_STATE_RESTORE_VM);
+        } else {
+            vm_stop(RUN_STATE_RESTORE_VM);
+            if (!was_running) {
+                vm_state_notify(false, RUN_STATE_RESTORE_VM);
+            }
         }
         xemu_xboxlive_before_load();
-        {
+        savelib(SAVELIB_BEFORE_LOAD);
+        if (undo) {
+            g_main_req.ok = xemu_undo_load(&g_main_req.err);
+        } else {
             bool handled;
             g_main_req.ok = xemu_fast_load(g_main_req.name, state_dir(),
                                            &handled, &g_main_req.err);
@@ -706,6 +761,15 @@ static void main_thread_bh(void *opaque)
             }
         }
         xemu_xboxlive_after_load();
+        if (g_main_req.ok) {
+            savelib(undo ? SAVELIB_AFTER_UNDO : SAVELIB_AFTER_LOAD);
+        }
+        /* A load that failed partway has lost the game too. */
+        xemu_undo_commit(g_main_req.ok || xemu_load_touched);
+        if (g_main_req.ok || xemu_load_touched) {
+            qatomic_set(&g_undo, !xemu_undo_have() ? 0 :
+                                 g_main_req.ok && undo && g_undo == 1 ? 2 : 1);
+        }
         ALOGI("loadstate '%s': %lld ms, ok=%d", g_main_req.name,
               (long long)(qemu_clock_get_ms(QEMU_CLOCK_REALTIME) - lt0),
               g_main_req.ok);
@@ -766,6 +830,13 @@ static void main_thread_bh(void *opaque)
         if (xemu_fast_prune(state_dir()) > 0) {
             xemu_snapshots_mark_dirty();
         }
+        xemu_undo_clean();
+        break;
+
+    case MAIN_OP_UNDO_DROP:
+        g_main_req.ok = true;
+        xemu_undo_drop();
+        qatomic_set(&g_undo, 0);
         break;
 
     case MAIN_OP_FLUSH:
@@ -776,6 +847,8 @@ static void main_thread_bh(void *opaque)
         }
         /* Stopped for good: the one time pruning is sure to be unseen. */
         xemu_fast_prune(state_dir());
+        xemu_undo_drop();
+        xemu_undo_clean();
         /* bdrv_drain_all_begin() asserts bql_locked() (qemu_in_main_thread ==
          * bql_locked() in this QEMU build) and manages BQL internally via
          * AIO_WAIT_WHILE_UNLOCKED — do NOT unlock BQL before calling it. */
@@ -916,16 +989,45 @@ bool xemu_android_save_state(const char *name)
     return ok;
 }
 
-bool xemu_android_load_state(const char *name)
+static bool load_or_undo(MainThreadOp op, const char *name, bool keep)
 {
     state_seq_lock();
-    bool ok = dispatch_main_op(MAIN_OP_LOAD, name);
+    g_main_req.keep = keep;
+    bool ok = dispatch_main_op(op, name);
     qemu_mutex_unlock(&g_state_seq);
     if (ok) {
         /* The state brought back the EEPROM as it was when it was made. */
         xemu_android_reapply_widescreen();
     }
     return ok;
+}
+
+/* keep: remember the place this leaves, for xemu_android_undo_load(). */
+bool xemu_android_load_state(const char *name, bool keep)
+{
+    return load_or_undo(MAIN_OP_LOAD, name, keep);
+}
+
+/* Back to where the last load was made from; again, and the undo is undone. */
+bool xemu_android_undo_load(void)
+{
+    return load_or_undo(MAIN_OP_UNDO, "undo", true);
+}
+
+/* 0: nothing to undo, 1: a load, 2: an undo.  Any thread. */
+int xemu_android_undo_state(void)
+{
+    return qatomic_read(&g_undo);
+}
+
+/* Frees the ~70 MB it takes. */
+void xemu_android_undo_drop(void)
+{
+    if (xemu_android_undo_state()) {
+        state_seq_lock();
+        dispatch_main_op(MAIN_OP_UNDO_DROP, NULL);
+        qemu_mutex_unlock(&g_state_seq);
+    }
 }
 
 /*
@@ -2431,7 +2533,10 @@ extern unsigned long long xemu_mmio_reads, xemu_mmio_writes;
 extern unsigned long long xemu_notdirty_writes, xemu_notdirty_smc;
 extern unsigned long long xemu_smc_aborts, xemu_smc_page_only;
 extern int g_xemu_smc_self;
+extern unsigned long long xemu_tb_page_drops;
+extern int g_xemu_tb_drop;
 static unsigned long long s_bench_start_smca, s_bench_start_smcp;
+static unsigned long long s_bench_start_drops;
 extern void xemu_notdirty_top(uint64_t *page, unsigned long long *hits);
 extern void xemu_dump_guest_map(void);
 extern const char *xemu_map_dir;
@@ -2607,6 +2712,7 @@ void xemu_android_benchmark_start(int frames)
     }
     s_bench_start_nd = xemu_notdirty_writes;
     s_bench_start_ndsmc = xemu_notdirty_smc;
+    s_bench_start_drops = xemu_tb_page_drops;
     s_bench_start_smca = xemu_smc_aborts;
     s_bench_start_smcp = xemu_smc_page_only;
     s_bench_start_rep_i = xemu_rep_iters;
@@ -3355,6 +3461,9 @@ static void bench_tick(void)
           "tracking; this is what a fork skipping surface downloads avoids",
           (xemu_notdirty_writes - s_bench_start_nd) / s_bench_frames_total,
           (xemu_notdirty_smc - s_bench_start_ndsmc) / s_bench_frames_total);
+
+    ALOGI("bench: PAGE DROPS tb_drop=%d, %llu | since boot %llu", g_xemu_tb_drop,
+          xemu_tb_page_drops - s_bench_start_drops, xemu_tb_page_drops);
 
     ALOGI("bench: SMC smc_self=%d, running block abandoned %llu, only its page "
           "was hit %llu | since boot %llu, %llu",
@@ -4643,6 +4752,10 @@ static void *qemu_main(void *opaque)
     qemu_init(gArgc, gArgv);
     ALOGI("qemu_main: qemu_init returned. Starting main loop...");
 #if defined(__ANDROID__) || defined(ANDROID)
+    xemu_undo_clean();                  /* of a run that was killed */
+    if (!g_android_resume_launch) {
+        savelib(SAVELIB_START);         /* before the console first runs */
+    }
     g_vm_hold_timer = timer_new_ms(QEMU_CLOCK_REALTIME, vm_hold_tick, NULL);
     vm_hold_tick(NULL);
     {

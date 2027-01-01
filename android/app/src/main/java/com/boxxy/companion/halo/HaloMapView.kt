@@ -8,6 +8,7 @@ import android.opengl.Matrix
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
+import com.boxxy.NativeInterface
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -25,11 +26,16 @@ import kotlin.math.sqrt
 
 /**
  * What the map draws, built off the GL thread by [HaloCompanion] and handed
- * over whole: the section's vertices, and index lists for the edges and faces
+ * over whole: the loaded section's vertices, and index lists for the edges and faces
  * of the rooms revealed so far.
  */
-class HaloMapScene(
+internal class HaloMapScene(
+    val map: String?,
     val section: HaloSection,
+    /** The explored rooms of the level's other sections: their vertices follow the section's. */
+    val around: HaloElsewhere?,
+    /** Of those, what to draw. */
+    val beyond: HaloElsewhere.Lists?,
     val lines: IntArray,
     val walls: IntArray,
     val floors: IntArray,
@@ -92,14 +98,14 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
     }
 
     private inner class MapRenderer : Renderer {
-        private var prog = 0; private var uMvp = 0; private var uColor = 0; private var uCut = 0; private var uEdge = 0
+        private var prog = 0; private var uMvp = 0; private var uPlace = 0; private var uColor = 0; private var uCut = 0; private var uEdge = 0
         private var uFollow = 0; private var uGrid = 0; private var uBlend = 0; private var uLevel = 0
         private var uAbove = 0; private var uLow = 0; private var uRim = 0
         /* The ground the cut follows: the one shown and the one before it, blended when it changes. */
         private val groundTex = IntArray(2); private var shownGround: HaloGround? = null
         private var groundAt = 0L; private var hasOldGround = false
-        private var vbo = 0; private var uploaded: HaloSection? = null
-        private val ibo = IntArray(4); private val count = IntArray(4)
+        private var vbo = 0; private var uploaded: HaloSection? = null; private var uploadedAround: HaloElsewhere? = null; private var uploadedMap: String? = null
+        private val ibo = IntArray(7); private val count = IntArray(7)
         private var shownScene: HaloMapScene? = null
         private var markerVbo = 0
         private var trailVbo = 0
@@ -116,9 +122,10 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
         override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
             prog = program(
                 // aA: a per-point opacity (the trail's fade); 1 unless an array is bound.
-                "#version 300 es\nuniform mat4 uMvp; layout(location=0) in vec3 aPos;\n" +
+                "#version 300 es\nuniform mat4 uMvp, uPlace; layout(location=0) in vec3 aPos;\n" +
                 "layout(location=1) in float aA; out float vZ; out float vA; out vec2 vXY;\n" +
-                "void main() { vZ = aPos.z; vXY = aPos.xy; vA = aA; gl_Position = uMvp * vec4(aPos, 1.0); }",
+                // uPlace: where a moving part is; the identity for everything else.
+                "void main() { vec4 p = uPlace * vec4(aPos, 1.0); vZ = p.z; vXY = p.xy; vA = aA; gl_Position = uMvp * p; }",
                 // The cutaway: nothing more than a storey above the floor there, or a few in the open
                 // (the ground grid, [HaloGround]: height and rise; uFollow 0: above the height uCut), so walls
                 // never stand between the camera and the floor; where a wall is sliced, a bright
@@ -151,7 +158,7 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
                 "  if (uEdge > 0.0 && cut - vZ < fwidth(vZ) * 1.6) { c = uRim; a = uEdge; }\n" +
                 "  o = vec4(c, a * vA);\n" +
                 "}")
-            uMvp = glGetUniformLocation(prog, "uMvp"); uRim = glGetUniformLocation(prog, "uRim"); uColor = glGetUniformLocation(prog, "uColor")
+            uMvp = glGetUniformLocation(prog, "uMvp"); uPlace = glGetUniformLocation(prog, "uPlace"); uRim = glGetUniformLocation(prog, "uRim"); uColor = glGetUniformLocation(prog, "uColor")
             uCut = glGetUniformLocation(prog, "uCut"); uEdge = glGetUniformLocation(prog, "uEdge")
             uFollow = glGetUniformLocation(prog, "uFollow"); uBlend = glGetUniformLocation(prog, "uBlend")
             uGrid = glGetUniformLocation(prog, "uGrid"); uLevel = glGetUniformLocation(prog, "uLevel")
@@ -159,6 +166,8 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
             glUseProgram(prog)
             glUniform1i(glGetUniformLocation(prog, "uGround"), 0)
             glUniform1i(glGetUniformLocation(prog, "uOldGround"), 1)
+            Matrix.setIdentityM(model4, 0); glUniformMatrix4fv(uPlace, 1, false, model4, 0)
+            shapes.clear()                              // they went with the last context
             glGenTextures(2, groundTex, 0)
             for (tex in groundTex) {
                 glBindTexture(GL_TEXTURE_2D, tex)
@@ -169,8 +178,8 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
                 glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, 1, 1, 0, GL_RED, GL_FLOAT, floats(FloatArray(1)))
             }
             shownGround = null; hasOldGround = false
-            val ids = IntArray(7); glGenBuffers(7, ids, 0)
-            vbo = ids[0]; for (i in 0..3) ibo[i] = ids[1 + i]; markerVbo = ids[5]; trailVbo = ids[6]
+            val ids = IntArray(10); glGenBuffers(10, ids, 0)
+            vbo = ids[0]; for (i in 0..6) ibo[i] = ids[1 + i]; markerVbo = ids[8]; trailVbo = ids[9]
             uploadedTrail = null
             // The player: an arrow (4 points, 2 triangles) and a ring, in units of the marker size.
             val m = ArrayList<Float>()
@@ -183,9 +192,16 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
             p(0f, 0f); p(0.8f, 0.8f); p(-0.8f, 0.8f); p(-0.8f, -0.8f); p(0.8f, -0.8f); p(0.8f, 0.8f)
             // From 77: a line straight up, 1 high.
             p(0f, 0f); m += 0f; m += 0f; m += 1f
+            // From 79: two chevrons pointing along x, for the ways out; 24 points.
+            for (x in floatArrayOf(-0.55f, 0.25f)) for (side in floatArrayOf(1f, -1f)) {
+                p(x, 0.8f * side); p(x + 0.3f, 0.8f * side); p(x + 0.9f, 0f)
+                p(x, 0.8f * side); p(x + 0.9f, 0f); p(x + 0.6f, 0f)
+            }
+            // From 103: a broad ring (a strip), for a way out with no direction; 50 points.
+            for (i in 0..24) { val a = i / 24f * 6.2832f; p(cos(a) * 0.9f, sin(a) * 0.9f); p(cos(a) * 0.6f, sin(a) * 0.6f) }
             glBindBuffer(GL_ARRAY_BUFFER, markerVbo)
             glBufferData(GL_ARRAY_BUFFER, m.size * 4, floats(m.toFloatArray()), GL_STATIC_DRAW)
-            uploaded = null; shownScene = null
+            uploaded = null; uploadedAround = null; uploadedMap = null; shownScene = null
         }
 
         override fun onSurfaceChanged(gl: GL10?, w: Int, h: Int) {
@@ -197,14 +213,22 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
             glClearColor(ink.back[0], ink.back[1], ink.back[2], 1f)
             glClear(GL_COLOR_BUFFER_BIT or GL_DEPTH_BUFFER_BIT)
             val scene = model.scene ?: return
-            if (uploaded !== scene.section) {
+            if (uploaded !== scene.section || uploadedAround !== scene.around) {
+                val own = scene.section.verts.size * 4; val more = scene.around?.verts
                 glBindBuffer(GL_ARRAY_BUFFER, vbo)
-                glBufferData(GL_ARRAY_BUFFER, scene.section.verts.size * 4, floats(scene.section.verts), GL_STATIC_DRAW)
-                uploaded = scene.section; hasTarget = false; glide.reset()
+                glBufferData(GL_ARRAY_BUFFER, own + (more?.size ?: 0) * 4, null, GL_STATIC_DRAW)
+                glBufferSubData(GL_ARRAY_BUFFER, 0, own, floats(scene.section.verts))
+                if (more != null && more.isNotEmpty()) glBufferSubData(GL_ARRAY_BUFFER, own, more.size * 4, floats(more))
+                // Into the next section of a level the player just walks on, and so does the view.
+                if (uploadedMap != scene.map) { hasTarget = false; glide.reset() }
+                uploaded = scene.section; uploadedAround = scene.around; uploadedMap = scene.map
+                for (s in shapes.values) glDeleteBuffers(2, s.ids, 0)
+                shapes.clear(); lastPlaces.clear()
             }
             if (shownScene !== scene) {
-                val lists = arrayOf(scene.depth, scene.walls, scene.floors, scene.lines)
-                for (i in 0..3) {
+                val b = scene.beyond; val none = IntArray(0)
+                val lists = arrayOf(scene.depth, scene.walls, scene.floors, scene.lines, b?.walls ?: none, b?.floors ?: none, b?.lines ?: none)
+                for (i in 0..6) {
                     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo[i])
                     glBufferData(GL_ELEMENT_ARRAY_BUFFER, max(4, lists[i].size * 4), ints(lists[i]), GL_DYNAMIC_DRAW)
                     count[i] = lists[i].size
@@ -247,35 +271,65 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
             if (ground != null && setGround(ground)) moving = true
             glUniform1f(uFollow, follow)
             glUniform1f(uLevel, if (ground != null && hasTarget) ground.at(target[0], target[1]) + CUT_ABOVE else 1e9f)
-            glUniform1f(uCut, if (ground != null) -1e9f else if (hasTarget) target[2] + CUT_ABOVE else 1e9f)
+            val cut = if (ground != null) -1e9f else if (hasTarget) target[2] + CUT_ABOVE else 1e9f
+            glUniform1f(uCut, cut)
             glUniform1f(uEdge, 0f)
             glUniform1f(uAbove, 0f)
             glUniform3f(uRim, ink.line[0], ink.line[1], ink.line[2])
             if (model.flying) glUniform2f(uLow, FLIGHT_FULL, FLIGHT_FADE) else glUniform2f(uLow, LOW_FULL, LOW_FADE)
-            glBindBuffer(GL_ARRAY_BUFFER, vbo)
             glEnableVertexAttribArray(0)
-            glVertexAttribPointer(0, 3, GL_FLOAT, false, 0, 0)
+            if (placeMovers()) moving = true
+            /* The section's list [i], and the same of what moves in it, each
+             * part cut a storey above its own floor. */
+            fun drawAll(i: Int, mode: Int) {
+                glBindBuffer(GL_ARRAY_BUFFER, vbo)
+                glVertexAttribPointer(0, 3, GL_FLOAT, false, 0, 0)
+                drawElems(i, mode)
+                if (placed.isEmpty()) return
+                glUniform1f(uFollow, 0f)
+                for ((s, at) in placed) {
+                    if (hasTarget && !model.flying && at[14] + s.floor * at[10] > target[2] + STOREY) continue
+                    glUniform1f(uCut, at[14] + s.floor * at[10] + CUT_ABOVE)
+                    glUniformMatrix4fv(uPlace, 1, false, at, 0)
+                    glBindBuffer(GL_ARRAY_BUFFER, s.ids[0]); glVertexAttribPointer(0, 3, GL_FLOAT, false, 0, 0)
+                    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s.ids[1])
+                    // Its walls and floors, one after the other, are also its depth.
+                    val from = when (i) { 0, 1 -> 0; 2 -> s.walls; else -> s.walls + s.floors }
+                    val n = when (i) { 0 -> s.walls + s.floors; 1 -> s.walls; 2 -> s.floors; else -> s.lines }
+                    glDrawElements(mode, n, GL_UNSIGNED_INT, from * 4)
+                }
+                Matrix.setIdentityM(model4, 0); glUniformMatrix4fv(uPlace, 1, false, model4, 0)
+                glUniform1f(uFollow, follow); glUniform1f(uCut, cut)
+            }
+            fun drawBeyond(i: Int, mode: Int) {
+                glBindBuffer(GL_ARRAY_BUFFER, vbo); glVertexAttribPointer(0, 3, GL_FLOAT, false, 0, 0)
+                drawElems(i, mode)
+            }
             glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL)
 
             // 1. Depth only, pushed back, so the lines on a face pass and the ones behind it don't.
             glColorMask(false, false, false, false); glDepthMask(true)
             glEnable(GL_POLYGON_OFFSET_FILL); glPolygonOffset(2f, 2f)
-            drawElems(0, GL_TRIANGLES)
+            drawAll(0, GL_TRIANGLES)
             glColorMask(true, true, true, true); glDepthMask(false)
             // 2. Faint fills: walls, then floors a little stronger.
             glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
             glPolygonOffset(1f, 1f)
             glUniform1f(uEdge, 0.9f)
-            glUniform4f(uColor, ink.fill[0], ink.fill[1], ink.fill[2], 0.16f); drawElems(1, GL_TRIANGLES)
+            glUniform4f(uColor, ink.fill[0], ink.fill[1], ink.fill[2], 0.16f); drawAll(1, GL_TRIANGLES)
+            glUniform1f(uEdge, 0.9f * BEYOND); glUniform4f(uColor, ink.fill[0], ink.fill[1], ink.fill[2], 0.16f * BEYOND); drawBeyond(4, GL_TRIANGLES)
             glUniform1f(uEdge, 0f)
-            glUniform4f(uColor, ink.fill[0], ink.fill[1], ink.fill[2], 0.28f); drawElems(2, GL_TRIANGLES)
+            glUniform4f(uColor, ink.fill[0], ink.fill[1], ink.fill[2], 0.28f); drawAll(2, GL_TRIANGLES)
+            glUniform4f(uColor, ink.fill[0], ink.fill[1], ink.fill[2], 0.28f * BEYOND); drawBeyond(5, GL_TRIANGLES)
             glDisable(GL_POLYGON_OFFSET_FILL)
             // 3. The edges.
-            glUniform4f(uColor, ink.line[0], ink.line[1], ink.line[2], 0.85f); drawElems(3, GL_LINES)
+            glUniform4f(uColor, ink.line[0], ink.line[1], ink.line[2], 0.85f); drawAll(3, GL_LINES)
+            glUniform4f(uColor, ink.line[0], ink.line[1], ink.line[2], 0.85f * BEYOND); drawBeyond(6, GL_LINES)
             // In flight, also a ghost of what is overhead: a bridge to fly under.
             if (model.flying) {
                 glDisable(GL_DEPTH_TEST)
                 glUniform1f(uAbove, OVERHEAD)
+                glBindBuffer(GL_ARRAY_BUFFER, vbo); glVertexAttribPointer(0, 3, GL_FLOAT, false, 0, 0)
                 glUniform4f(uColor, ink.line[0], ink.line[1], ink.line[2], 0.35f); drawElems(3, GL_LINES)
                 glUniform1f(uAbove, 0f)
                 glEnable(GL_DEPTH_TEST)
@@ -312,6 +366,7 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
             // storey the map shows there and below (dimmer far below).  From
             // here on, nothing is cut by the ground: markers are flat shapes.
             glUniform1f(uFollow, 0f); glUniform1f(uLevel, 1e9f)
+            for (e in model.exits) drawExit(e, dist, pos, ground)
             val others = model.markers
             if (pos != null && others.isNotEmpty()) {
                 glDisable(GL_DEPTH_TEST)
@@ -394,6 +449,42 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
             if (moving) requestRender()
         }
 
+        /** A shape's buffers -- vertices; walls, floors and lines, one after the other -- and how long each list is. */
+        private inner class Uploaded(s: HaloShape) {
+            val ids = IntArray(2).also { glGenBuffers(2, it, 0) }
+            val walls = s.walls.size; val floors = s.floors.size; val lines = s.lines.size; val floor = s.floor
+            init {
+                glBindBuffer(GL_ARRAY_BUFFER, ids[0])
+                glBufferData(GL_ARRAY_BUFFER, s.verts.size * 4, floats(s.verts), GL_STATIC_DRAW)
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ids[1])
+                val all = s.walls + s.floors + s.lines
+                glBufferData(GL_ELEMENT_ARRAY_BUFFER, all.size * 4, ints(all), GL_STATIC_DRAW)
+            }
+        }
+        private val shapes = HashMap<HaloShape, Uploaded>()
+        /** What moves, and its matrix, for this frame. */
+        private val placed = ArrayList<Pair<Uploaded, FloatArray>>()
+        private val lastPlaces = HashMap<Long, FloatArray>()
+        private val placeBuf = ByteBuffer.allocateDirect(HaloMover.PLACE).order(ByteOrder.LITTLE_ENDIAN)
+
+        /** Fills [placed], from the game as it is now ([HaloGlide] has why); true while any of it moves. */
+        private fun placeMovers(): Boolean {
+            placed.clear()
+            var moving = false
+            for (m in model.movers) {
+                val now = if (NativeInterface.readGuestRam(m.at, placeBuf, HaloMover.PLACE)) HaloMover.place(placeBuf) else null
+                // Gone since: only a place near the one checked will do.
+                val f = now?.takeIf { p -> (10..12).all { abs(p[it] - m.place[it]) < 5f } } ?: m.place
+                if (lastPlaces.put(m.at, f)?.contentEquals(f) == false) moving = true
+                val at = FloatArray(16)
+                for (k in 0..2) for (j in 0..2) at[4 * k + j] = f[0] * f[1 + 3 * k + j]
+                for (j in 0..2) at[12 + j] = f[10 + j]
+                at[15] = 1f
+                placed += shapes.getOrPut(m.shape) { Uploaded(m.shape) } to at
+            }
+            return moving
+        }
+
         /** Bind [g] for the cut, blending from the last one; true while that is still going. */
         private fun setGround(g: HaloGround): Boolean {
             val now = android.os.SystemClock.uptimeMillis()
@@ -413,6 +504,39 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
             glUniform1f(uBlend, blend * blend * (3f - 2f * blend))
             glUniform3f(uGrid, g.x0, g.y0, g.cell)
             return blend < 1f
+        }
+
+        /**
+         * A way out: chevrons on the floor pointing through it -- upright, as
+         * seen on screen, where the way is up or down (a lift).  The waypoints'
+         * orange; the one the player came in by, a faint green.
+         */
+        private fun drawExit(e: HaloExit, dist: Float, pos: FloatArray?, ground: HaloGround?) {
+            val floor = ground?.at(e.at[0], e.at[1])
+            if (pos != null && !model.flying && e.at[2] > max(floor ?: pos[2], pos[2]) + STOREY) return
+            glDisable(GL_DEPTH_TEST)
+            glUniform1f(uCut, 1f); glUniform1f(uEdge, 0f)
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0); glBindBuffer(GL_ARRAY_BUFFER, markerVbo)
+            glVertexAttribPointer(0, 3, GL_FLOAT, false, 0, 0)
+            val size = max(0.6f, dist / 30f) * 0.8f
+            val way = e.way
+            val across = if (way == null) 0f else sqrt(way[0] * way[0] + way[1] * way[1])
+            Matrix.setIdentityM(model4, 0)
+            if (way != null && abs(way[2]) > across) {
+                // In the plane of the screen: its axes are the view's rows.
+                for (k in 0..2) { model4[k] = view[1 + 4 * k] * if (way[2] > 0) 1f else -1f
+                                  model4[4 + k] = view[4 * k]; model4[8 + k] = view[2 + 4 * k] }
+                for (k in 0..2) model4[12 + k] = e.at[k] + if (k == 2) size else 0f
+            } else {
+                Matrix.translateM(model4, 0, e.at[0], e.at[1], e.at[2] + 0.1f)
+                if (way != null) Matrix.rotateM(model4, 0, Math.toDegrees(atan2(way[1], way[0]).toDouble()).toFloat(), 0f, 0f, 1f)
+            }
+            Matrix.scaleM(model4, 0, size, size, size)
+            Matrix.multiplyMM(tmp, 0, mvp, 0, model4, 0)
+            glUniformMatrix4fv(uMvp, 1, false, tmp, 0)
+            if (e.cameBy) glUniform4f(uColor, 0.35f, 1f, 0.55f, 0.45f) else glUniform4f(uColor, 1f, 0.58f, 0.40f, 1f)
+            // A one-way drop has nothing to tell its direction by: a ring.
+            if (way != null) glDrawArrays(GL_TRIANGLES, 79, 24) else glDrawArrays(GL_TRIANGLE_STRIP, 103, 50)
         }
 
         /**
@@ -471,6 +595,8 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
     private companion object {
         /** World units (about 3 m each) kept above the floor: a storey's walls, no ceiling. */
         const val CUT_ABOVE = HaloGround.RISE
+        /** How strongly the explored rooms of other sections show, of the loaded one's. */
+        const val BEYOND = 0.5f
         /** Changing to another storey's ground. */
         const val BLEND_MS = 400f
         /** Below the cut by this much, geometry starts to dim, down to 30% at [LOW_FADE]. */
@@ -506,9 +632,12 @@ class HaloMapView(context: Context, private val model: HaloMapModel) : GLSurface
 /** The map's own colours, red, green, blue: its edges, its surfaces and what is behind them. */
 class HaloMapColours(val line: FloatArray, val fill: FloatArray, val back: FloatArray)
 
+/** A way into another section: where, which way (null: unknown), and whether the player came in by it. */
+class HaloExit(val at: FloatArray, val way: FloatArray?, val cameBy: Boolean)
+
 /** What the map shows and how it is looked at; shared by the companion's thread and the view. */
 class HaloMapModel(val colours: HaloMapColours) {
-    @Volatile var scene: HaloMapScene? = null
+    @Volatile internal var scene: HaloMapScene? = null
     @Volatile var pos: FloatArray? = null
     @Volatile var fwd: FloatArray? = null
     /** Where those were read, to read them again ([HaloGlide]). */
@@ -521,6 +650,10 @@ class HaloMapModel(val colours: HaloMapColours) {
     @Volatile var ground: HaloGround? = null
     /** Units, vehicles and pickups near the player. */
     @Volatile var markers: List<HaloMarker> = emptyList()
+    /** The parts of the level that move. */
+    @Volatile var movers: List<HaloMover> = emptyList()
+    /** The ways out of the section. */
+    @Volatile var exits: List<HaloExit> = emptyList()
     /** The game's waypoints: world positions. */
     @Volatile var waypoints: List<FloatArray> = emptyList()
     /** Where the player has walked: x, y, z, opacity per point, oldest first. */

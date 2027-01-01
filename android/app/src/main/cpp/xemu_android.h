@@ -116,6 +116,7 @@ void xemu_android_benchmark_start(int frames);
 
 /* Skip the Xbox startup animation; must be set before qemu_init(). */
 void xemu_android_set_skip_boot_anim(bool enabled);
+void xemu_android_set_resume_launch(bool resume);
 
 /* NAT networking and the guest's upstream DNS server; before qemu_init(). */
 void xemu_android_set_network(bool enabled, const char *dns);
@@ -177,7 +178,10 @@ void xemu_android_get_rumble(uint16_t *left, uint16_t *right);
 /* Return true on success.  On failure the reason is available from
  * xemu_android_last_state_error() until the next call. */
 bool xemu_android_save_state(const char *name);
-bool xemu_android_load_state(const char *name);
+bool xemu_android_load_state(const char *name, bool keep);
+bool xemu_android_undo_load(void);
+int xemu_android_undo_state(void);
+void xemu_android_undo_drop(void);
 /* Diagnostics (debuggable builds): copy guest physical memory to a buffer. */
 void xemu_android_debug_read_phys(uint64_t addr, void *buf, uint64_t len);
 /* Guest RAM for the game companions; false outside RAM or before start. */

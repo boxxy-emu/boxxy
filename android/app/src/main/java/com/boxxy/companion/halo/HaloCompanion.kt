@@ -75,7 +75,8 @@ internal class HaloGame(
  * room, position, facing.  A new section's geometry is built from its BSP in
  * RAM ([HaloSection.load]); entering a room reveals all of it, except the huge
  * outdoor areas, which appear within [SIGHT] of where the player has been.
- * What has been revealed is kept per section, and between sessions ([RevealStore]).
+ * What has been revealed is kept per section, and between sessions ([RevealStore]); the
+ * level's other sections show around the loaded one, fainter ([HaloElsewhere]).
  * Holding a finger on the map offers to clear it.
  */
 class HaloCompanion internal constructor(private val context: Context, private val game: HaloGame,
@@ -106,7 +107,7 @@ class HaloCompanion internal constructor(private val context: Context, private v
     private val profile = mutableStateOf<HaloProfile?>(null)
     private val askClear = mutableStateOf(false)
     private val store = RevealStore(java.io.File(context.filesDir, "companion/${game.folder}"))
-    /** A clear asked for from the UI, done on the map thread: [CLEAR_AREA] or [CLEAR_ALL]. */
+    /** A clear asked for from the UI, done on the map thread: [CLEAR_LEVEL] or [CLEAR_ALL]. */
     @Volatile private var clearRequest = 0
 
     @Volatile private var running = false
@@ -154,12 +155,16 @@ class HaloCompanion internal constructor(private val context: Context, private v
         val live = game.source()
         var section: HaloSection? = null
         var floors: HaloFloors? = null
+        /* The level's other sections, where explored. */
+        var around: HaloElsewhere? = null
         var lastPos: FloatArray? = null
         var lastMarkerCounts: Map<HaloMarkerKind, Int>? = null
         /* The trail: positions every TRAIL_STEP of movement, at most
-         * TRAIL_LENGTH of path, cleared on a new section or a jump. */
+         * TRAIL_LENGTH of path, cleared on a new level or a jump. */
         val trail = ArrayDeque<FloatArray>()
         var trailKey: String? = null
+        /* Where the player last was: the level, its section, the place. */
+        var wasMap: String? = null; var wasIn = -1; var was: FloatArray? = null
         var key: String? = null
         var lastVitals: HaloVitals? = null
         var known = profileStore.load()
@@ -168,8 +173,9 @@ class HaloCompanion internal constructor(private val context: Context, private v
         try { while (running) {
             try {
                 when (clearRequest) {
-                    CLEAR_AREA -> key?.let { reveals.remove(it); store.delete(it) }
-                    CLEAR_ALL -> { reveals.clear(); store.deleteAll() }
+                    CLEAR_LEVEL -> key?.substringBefore('/')?.let { m ->
+                        reveals.keys.removeAll { it.startsWith("$m/") }; store.deleteLevel(m); around = null }
+                    CLEAR_ALL -> { reveals.clear(); store.deleteAll(); around = null }
                 }
                 if (clearRequest != 0) { clearRequest = 0; model.scene = null; lastPos = null }
                 val snap = live.tick()
@@ -188,17 +194,31 @@ class HaloCompanion internal constructor(private val context: Context, private v
                     post("", "", "", away = true)
                 } else {
                     val ref = snap.section
+                    if (ref != null && snap.pos != null && snap.map != null) {
+                        val p = was
+                        if (snap.map != wasMap) { if (wasMap != null && System.currentTimeMillis() - loadedAt > LOAD_MS) entry = null }
+                        else if (ref.index != wasIn && p != null) { crossed(live, snap.map, wasIn, ref.index, p, snap.pos); exitsChanged = true }
+                        wasMap = snap.map; wasIn = ref.index; was = snap.pos
+                    }
                     if (ref != null && (section == null || section.ref != ref)) {
                         val t0 = System.nanoTime()
                         section = live.load(ref)
                         Log.i(TAG, "section ${snap.map}/${ref.name}: " + (section?.let {
                             "${it.tris} faces, ${it.edges} edges, ${it.clusters} rooms" } ?: "did not parse") +
                             " in ${(System.nanoTime() - t0) / 1_000_000} ms")
-                        model.scene = null; model.ground = null; model.under = null
+                        // Within a level, what was shown stays until the new section is ready.
+                        if (model.scene?.map != snap.map) model.scene = null
+                        if (model.scene == null) model.ground = null
+                        model.under = null; model.movers = emptyList(); model.exits = emptyList()
                         lastPos = null
+                        saveDirty(force = true)          // what follows reads it back
                         val t1 = System.nanoTime()
-                        floors = section?.let { HaloFloors(it) }
-                        Log.i(TAG, "floors in ${(System.nanoTime() - t1) / 1_000_000} ms")
+                        around = section?.takeIf { it.tris > 0 && snap.map != null && snap.map != "ui" }
+                            ?.let { elsewhere(snap.map!!, "${snap.map}/${ref.name}", it) }
+                        val t2 = System.nanoTime()
+                        floors = section?.let { HaloFloors(it, around) }
+                        Log.i(TAG, "${around?.faces ?: 0} faces around it in ${(t2 - t1) / 1_000_000} ms, " +
+                              "floors in ${(System.nanoTime() - t2) / 1_000_000} ms")
                     }
                     val sec = section?.takeIf { ref != null && it.ref == ref && it.tris > 0 }
                     if (snap.map == "ui") {                      // the main menu is a level too, with nothing in it
@@ -239,15 +259,20 @@ class HaloCompanion internal constructor(private val context: Context, private v
                                 if (revealSight(sec, r, pos, snap.flying)) { rebuild = true; r.dirty = true }
                             }
                         }
+                        if (exitsChanged) { exitsChanged = false; rebuild = true }
                         if (rebuild) {
-                            model.scene = buildScene(sec, r)
+                            val t3 = System.nanoTime()
+                            val shown = sec.drawable(r.seen) { r.rooms[it] }
+                            model.exits = exits(live, ref!!, snap.map!!, sec, shown)
+                            model.scene = buildScene(snap.map, sec, shown, around)
                             Log.i(TAG, "rooms ${r.rooms.count { it }} revealed (in ${snap.cluster}) at " +
                                   pos?.joinToString { "%.1f".format(it) } + ": " +
-                                  "${model.scene!!.lines.size / 2} edges, ${model.scene!!.depth.size / 3} faces")
+                                  "${model.scene!!.lines.size / 2} edges, ${model.scene!!.depth.size / 3} faces, " +
+                                  "${(model.scene!!.beyond?.lines?.size ?: 0) / 2} edges around in ${(System.nanoTime() - t3) / 1_000_000} ms")
                         }
                         // The player nowhere in this section, and none of it explored: a cutscene, or loading.
                         val nowhere = r.rooms.none { it } && snap.cluster !in 0 until sec.clusters
-                        if (trailKey != key) { trail.clear(); trailKey = key; model.trail = null }
+                        if (trailKey != snap.map) { trail.clear(); trailKey = snap.map; model.trail = null }
                         if (pos != null) {
                             val last = trail.lastOrNull()
                             if (last != null && dist(last, pos) > TRAIL_JUMP) trail.clear()
@@ -263,6 +288,13 @@ class HaloCompanion internal constructor(private val context: Context, private v
                         }
                         val moved = pos != null && (lastPos == null || dist(lastPos, pos) > 0.01f)
                         model.body = snap.body; model.pos = pos; model.fwd = snap.fwd; model.flying = snap.flying
+                        // Machinery shows with the room it is in, or once the player is on or beside it.
+                        val movers = snap.movers.filter { m -> pos != null && (r.rooms.getOrElse(m.room) { false } ||
+                            dist(pos, floatArrayOf(m.place[10], m.place[11], m.place[12])) < BESIDE) }
+                        val moversChanged = model.movers.size != movers.size ||
+                            movers.indices.any { model.movers[it].at != movers[it].at || !model.movers[it].place.contentEquals(movers[it].place) }
+                        if (model.movers.size != movers.size) Log.i(TAG, "machinery: ${movers.size} parts of ${snap.movers.size}")
+                        model.movers = movers
                         val markersChanged = model.markers != snap.markers
                         val counts = snap.markers.groupingBy { it.kind }.eachCount()
                         if (counts != lastMarkerCounts) {
@@ -276,7 +308,7 @@ class HaloCompanion internal constructor(private val context: Context, private v
                             model.waypoints = snap.waypoints
                             Log.i(TAG, "waypoints: " + snap.waypoints.joinToString("; ") { w -> w.joinToString { "%.1f".format(it) } })
                         }
-                        if (rebuild || groundChanged || moved || markersChanged || waypointsChanged) { model.changed(); lastPos = pos?.copyOf() }
+                        if (rebuild || groundChanged || moved || moversChanged || markersChanged || waypointsChanged) { model.changed(); lastPos = pos?.copyOf() }
                         post(levelName(snap.map), areaName(snap.map, sec.ref.name),
                              if (pos == null) "No player right now" else "",
                              snap.objective ?: "", waypointDistance(pos, snap.waypoints),
@@ -350,37 +382,91 @@ class HaloCompanion internal constructor(private val context: Context, private v
         return outdoor
     }
 
-    /** The edges and faces of what has been revealed; the Mac viewer's rebuild(). */
-    private fun buildScene(sec: HaloSection, r: Reveal): HaloMapScene {
-        val minAngle = if (sec.outdoor) 50 else 30
-        fun hidden(m: Int) = m == HaloSection.WATER || m == HaloSection.INVISIBLE
-        fun low(m: Int) = m == HaloSection.NATURAL || hidden(m)
-        // A face shows once any room it borders has been visited; never if it only borders the outside.
-        fun roomOn(rs: Int) = sec.anyRoom(rs) { !sec.boundary[it] && r.rooms[it] }
-        fun out(rs: Int) = !sec.anyRoom(rs) { !sec.boundary[it] }
+    /** The edges and faces of what has been revealed, and of what was in the level's other sections. */
+    private fun buildScene(map: String?, sec: HaloSection, shown: Explored, around: HaloElsewhere?): HaloMapScene {
         val lines = IntList(); val walls = IntList(); val floors = IntList(); val depth = IntList()
-        for (e in 0 until sec.edges) {
-            if (sec.eang[e] < minAngle) continue
-            val ua = sec.eup[2*e]; val ub = sec.eup[2*e+1]
-            if (ua < CEILING && ub < CEILING) continue                        // cutaway: no ceilings
-            val ma = sec.emat[2*e]; val mb = sec.emat[2*e+1]
-            if (hidden(ma) && hidden(mb)) continue
-            val a = sec.ecl[2*e]; val b = sec.ecl[2*e+1]
-            if (out(a) && out(b)) continue
-            val i0 = sec.eidx[2*e]; val i1 = sec.eidx[2*e+1]
-            if (low(ma) && low(mb)) { if (r.seen[i0] && r.seen[i1]) lines.add(i0, i1) }
-            else if (roomOn(a) || roomOn(b)) lines.add(i0, i1)
-        }
-        for (t in 0 until sec.tris) {
-            val c = sec.triCl[t]; val up = sec.triUp[t]; val mk = sec.triMat[t]
-            if (out(c) || up < CEILING || mk >= HaloSection.WATER) continue
+        for (e in shown.edges) lines.add(sec.eidx[2*e], sec.eidx[2*e+1])
+        for (t in shown.faces) {
             val k0 = sec.tri[3*t]; val k1 = sec.tri[3*t+1]; val k2 = sec.tri[3*t+2]
-            val on = if (mk == HaloSection.NATURAL) r.seen[k0] && r.seen[k1] && r.seen[k2] else roomOn(c)
-            if (!on) continue
-            (if (up > FLOOR) floors else walls).add(k0, k1, k2)
+            (if (sec.triUp[t] > FLOOR) floors else walls).add(k0, k1, k2)
             depth.add(k0, k1, k2)
         }
-        return HaloMapScene(sec, lines.toArray(), walls.toArray(), floors.toArray(), depth.toArray())
+        val beyond = around?.lists(shown, sec.edges, sec.tris, sec.verts.size / 3)
+        if (beyond != null) { depth.add(*beyond.walls); depth.add(*beyond.floors) }
+        return HaloMapScene(map, sec, around, beyond, lines.toArray(), walls.toArray(), floors.toArray(), depth.toArray())
+    }
+
+    /** The shapes of level [shapesOf]'s other sections, by [RevealStore.names]. */
+    private val shapes = HashMap<String, HaloSection>()
+    private var shapesOf: String? = null
+
+    /** What is explored of [map]'s sections other than [key], the loaded one; null if nothing. */
+    private fun elsewhere(map: String, key: String, sec: HaloSection): HaloElsewhere? {
+        if (shapesOf != map) { shapes.clear(); shapesOf = map }
+        if (!store.hasShape(key, sec)) store.saveShape(key, sec)
+        val others = ArrayList<Pair<HaloSection, Explored>>()
+        for (name in store.names(map)) if (name != store.safe(key)) {
+            val s = shapes[name] ?: store.loadShape(name)?.also { shapes[name] = it } ?: continue
+            val r = store.load(name, s.clusters, s.verts.size / 3) ?: continue
+            others += s to s.drawable(r.seen) { r.rooms[it] }
+        }
+        return if (others.isEmpty()) null else HaloElsewhere(sec, others)
+    }
+
+    /** Section [to] of level [map], entered from [from] near [at]. */
+    private class Entry(val map: String, val from: Int, val to: Int, val at: FloatArray)
+    /** How the player came into the section they are in; null if not known. */
+    @Volatile private var entry: Entry? = null
+    /** As it was before the last load of a state, for when that is undone. */
+    private var entryBefore: Entry? = null
+    /** When a state was last loaded: a section change then is no walk. */
+    @Volatile private var loadedAt = 0L
+    @Volatile private var exitsChanged = false
+
+    override fun stateSaved(name: String) {
+        val f = entryFile(name); val e = entry
+        try {
+            if (e == null) { f.delete(); return }
+            f.parentFile?.mkdirs()
+            f.writeText("${e.map} ${e.from} ${e.to} ${e.at.joinToString(" ")}")
+        } catch (x: java.io.IOException) { Log.w(TAG, "the way in was not saved with $name", x) }
+    }
+
+    override fun stateLoaded(name: String) {
+        entryBefore = entry
+        setEntry(try {
+            val w = entryFile(name).takeIf { it.isFile }?.readText()?.trim()?.split(' ')
+            if (w?.size == 6) Entry(w[0], w[1].toInt(), w[2].toInt(), FloatArray(3) { w[3 + it].toFloat() }) else null
+        } catch (x: java.io.IOException) { null } catch (x: NumberFormatException) { null })
+    }
+
+    override fun loadUndone() { val e = entry; setEntry(entryBefore); entryBefore = e }
+
+    private fun setEntry(e: Entry?) {
+        loadedAt = System.currentTimeMillis(); entry = e; exitsChanged = true
+    }
+
+    private fun entryFile(name: String) = java.io.File(context.filesDir, "companion/${game.folder}_entry/${store.safe(name)}")
+
+    /** The player is in another section of [map] than before: by which way, if they walked. */
+    private fun crossed(live: HaloSource, map: String, from: Int, to: Int, was: FloatArray, pos: FloatArray) {
+        if (System.currentTimeMillis() - loadedAt < LOAD_MS) return
+        val near = live.joins.any { it.from == from && it.to == to && dist(it.past, pos) < AT_JOIN }
+        entry = if (near && dist(was, pos) < AT_JOIN) Entry(map, from, to, pos.copyOf()) else null
+    }
+
+    /**
+     * The ways out of the loaded section, where explored, the one the player
+     * came in by told apart.  Having been where one leads is no reason to leave it
+     * out -- both games send the player back through places they know.
+     */
+    private fun exits(live: HaloSource, loaded: HaloSectionRef, map: String, sec: HaloSection, shown: Explored): List<HaloExit> {
+        val out = live.joins.filter { it.from == loaded.index }
+        val back = entry?.takeIf { it.map == map && it.to == loaded.index }
+            ?.let { e -> out.filter { it.to == e.from }.minByOrNull { dist(it.at, e.at) }?.takeIf { dist(it.at, e.at) < AT_JOIN } }
+        return out.mapNotNull { j ->
+            sec.floorOf(shown.faces, j.at, DEEP)?.let { HaloExit(floatArrayOf(j.at[0], j.at[1], it), j.way, j === back) }
+        }.also { l -> Log.i(TAG, "ways out: " + l.joinToString("; ") { e -> e.at.joinToString(" ") { "%.0f".format(it) } + if (e.cameBy) " (came by)" else "" }) }
     }
 
     private fun levelName(map: String?): String = map?.let { game.levels[it] ?: it } ?: ""
@@ -430,7 +516,7 @@ class HaloCompanion internal constructor(private val context: Context, private v
             Text("\u25C6 " + distance.value, style = text.copy(fontSize = 15.sp, color = Color(0xFFFF9466)), modifier = modifier)
     }
 
-    /** Held finger on the map: clear what has been explored, here or everywhere. */
+    /** Held finger on the map: clear what has been explored, in this level or everywhere. */
     @Composable
     private fun ClearPrompt(cyan: Color) {
         val dismiss = { askClear.value = false }
@@ -451,7 +537,7 @@ class HaloCompanion internal constructor(private val context: Context, private v
                         Text(label, style = text.copy(fontSize = 13.sp, color = cyan))
                     }
                 }
-                if (area.value.isNotEmpty()) choice("THIS AREA") { clearRequest = CLEAR_AREA }
+                if (area.value.isNotEmpty()) choice("THIS LEVEL") { clearRequest = CLEAR_LEVEL }
                 choice("ALL OF ${game.name.uppercase()}") { clearRequest = CLEAR_ALL }
                 choice("CANCEL") {}
             }
@@ -473,13 +559,20 @@ class HaloCompanion internal constructor(private val context: Context, private v
             GAMES[gameKey]?.let { HaloCompanion(context, it, disc) }
 
         private const val TAG = "halo-map"
-        private const val CEILING = -70; private const val FLOOR = 70   // face normal z x100
+        /** How far below the middle of a trigger its floor may be. */
+        private const val DEEP = 6f
+        /** How near a join, in world units, a change of section is through it: lifts are 25 wide. */
+        private const val AT_JOIN = 25f
+        private const val LOAD_MS = 3000L
+        /** World units from the player to a machine's middle. */
+        private const val BESIDE = 8f
+        private const val FLOOR = 70   // face normal z x100
         private const val BIG_ROOM = 150f                 // rooms larger than this reveal by sight
         private const val SIGHT = 30f
         private const val METRES = 3.048f                // per world unit, as Halo's HUD counts
         private const val EYE = 0.62f                     // the player's eyes above their feet
         private const val SAVE_EVERY_MS = 3000L
-        private const val CLEAR_AREA = 1; private const val CLEAR_ALL = 2
+        private const val CLEAR_LEVEL = 1; private const val CLEAR_ALL = 2
 
         private val HUD = TextStyle(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Medium,
                                     letterSpacing = 2.sp)
