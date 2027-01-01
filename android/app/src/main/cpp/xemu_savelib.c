@@ -932,7 +932,53 @@ static bool take(Lib *l, Save *s, const Tree *t, int64_t seen)
     return true;
 }
 
+/*
+ * Undoing a load takes back the saves made since, too: the newest of each is
+ * then the one that was the newest when that load was made.  Noted before
+ * every load, in use once it is through.
+ */
+typedef struct Head {
+    char title[9], name[43];
+    uint64_t hash;
+} Head;
+
+typedef struct Heads {
+    Head *v;
+    int n;
+} Heads;
+
+static Heads g_before, g_undo;
+
+static void heads_note(Heads *h, const Lib *l)
+{
+    free(h->v);
+    h->n = 0;
+    h->v = calloc(l->n + 1, sizeof(Head));
+    for (int i = 0; h->v && i < l->n; i++) {
+        const Save *s = &l->save[i];
+        if (s->nver && !s->deleted) {
+            Head *e = &h->v[h->n++];
+            memcpy(e->title, s->title, sizeof(e->title));
+            memcpy(e->name, s->name, sizeof(e->name));
+            e->hash = s->ver[0].hash;
+        }
+    }
+}
+
+static bool was_newest(const char *title, const char *name, uint64_t hash)
+{
+    for (int i = 0; i < g_undo.n; i++) {
+        const Head *e = &g_undo.v[i];
+        if (e->hash == hash && !strcasecmp(e->title, title) &&
+            !strcasecmp(e->name, name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 typedef struct Scan {
+    bool undo;
     int saves, taken, gone, failed;
     uint64_t bytes;
 } Scan;
@@ -952,7 +998,9 @@ static void look_at(Lib *l, const char *title, const char *name, const Tree *t,
     sc->bytes += t->bytes;
     bool played = !after_load && l->disk_id && s->base != t->hash;
     bool take_it;
-    if (played) {
+    if (sc->undo && was_newest(title, name, t->hash)) {
+        take_it = s->deleted || !s->nver || s->ver[0].hash != t->hash;
+    } else if (played) {
         take_it = !s->nver || s->ver[0].hash != t->hash || s->deleted;
     } else {
         take_it = !s->deleted &&
@@ -1045,7 +1093,6 @@ static bool scan(Lib *l, const Fatx *f, uint64_t disk_id, bool after_load,
     uint32_t udata = find_root(f, "UDATA");
     Dir ud;
 
-    memset(sc, 0, sizeof(*sc));
     if (!udata || !dir_read(f, udata, &ud)) {
         return false;
     }
@@ -1206,11 +1253,13 @@ static double ms_now(void)
 bool savelib_run(const char *dir, const SavelibIO *io, uint64_t disk_id,
                  SavelibWhen when)
 {
-    static const char *const names[] = { "before load", "after load", "start" };
+    static const char *const names[] = { "before load", "after load", "start",
+                                         "after undo" };
+    bool after = when == SAVELIB_AFTER_LOAD || when == SAVELIB_AFTER_UNDO;
     double t0 = ms_now();
     Fatx f;
     Lib l;
-    Scan sc;
+    Scan sc = { .undo = when == SAVELIB_AFTER_UNDO };
     int put = 0, failed = 0;
 
     if (!fatx_open(&f, io)) {
@@ -1218,8 +1267,15 @@ bool savelib_run(const char *dir, const SavelibIO *io, uint64_t disk_id,
         return false;
     }
     lib_load(&l, dir);
-    bool ok = scan(&l, &f, disk_id, when == SAVELIB_AFTER_LOAD, time(NULL), &sc);
+    bool ok = scan(&l, &f, disk_id, after, time(NULL), &sc);
     double t1 = ms_now();
+    if (when == SAVELIB_BEFORE_LOAD) {
+        heads_note(&g_before, &l);
+    } else if (after) {
+        free(g_undo.v);
+        g_undo = g_before;
+        g_before = (Heads){ 0 };
+    }
     if (ok && when == SAVELIB_START) {
         put = put_back(&l, &f, &failed);
     }

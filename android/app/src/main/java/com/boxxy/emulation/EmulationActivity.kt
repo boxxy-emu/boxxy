@@ -76,6 +76,8 @@ private const val PANEL_IDLE_MS = 15_000L
 private const val EDIT_IDLE_MS = 8_000L
 /** How long a tile that opens another screen shows its press first. */
 private const val PULSE_NAV_MS = 120L
+/** How long the lower screen offers to undo a load. */
+private const val UNDO_OFFER_MS = 8_000L
 /** Keys that, after a touch, only reveal the controller highlight. */
 private val REVEAL_KEYS = setOf(
     KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_UP,
@@ -332,7 +334,11 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
                         quietBenchWatch(BENCH_QUIET_MS)
                         Thread {
                             if (named != null) {
-                                val err = NativeInterface.loadState(named)
+                                /* "undo" goes back; "keep" loads as the menus do. */
+                                val err = if (named == "undo") NativeInterface.undoLoad()
+                                          else if (intent.getBooleanExtra("keep", false)) loadKeepingPlace(named)
+                                          else NativeInterface.loadState(named)
+                                runOnUiThread { refreshUndo() }
                                 Log.i("xemu-android", "loadstate: '$named' -> ${err ?: "ok"}")
                             } else {
                                 loadStateSlot(slot)
@@ -1415,6 +1421,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         runOnUiThread {
             panelState.status.value = text
             panelState.statusIsError.value = isError
+            panelState.undoOffer.value = null
             notePanelActivity()      /* a message is worth waking the panel for */
             messageHide?.let { messageView.removeCallbacks(it) }
             messageText.value = text
@@ -1570,6 +1577,8 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
                 onTogglePerf = { togglePerfOverlay() },
                 onSaveState = { dismissOverlay(); showSlotPicker(isSave = true) },
                 onLoadState = { dismissOverlay(); showSlotPicker(isSave = false) },
+                undoLabel = undoLabel(),
+                onUndoLoad = { dismissOverlay(); executeUndoLoad() },
                 onMapControls = {
                     dismissOverlay()
                     startActivity(Intent(this@EmulationActivity,
@@ -1656,9 +1665,10 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
                             val err = if (isSave) {
                                 saveSlotState(name)
                             } else {
-                                NativeInterface.loadState(name)
+                                loadKeepingPlace(name)
                             }
                             runOnUiThread {
+                                refreshUndo()
                                 busy.value = false
                                 errorText.value = err
                                 if (err != null) {
@@ -2260,7 +2270,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
      * from a hotkey froze the UI until the snapshot was done — and then said
      * "Saved" whether or not it had worked.
      */
-    private fun runStateOp(busyMsg: String, okMsg: String, op: () -> String?) {
+    private fun runStateOp(busyMsg: String, okMsg: String, isLoad: Boolean = false, op: () -> String?) {
         if (stateOpInFlight) {
             return
         }
@@ -2270,8 +2280,10 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
             val err = op()
             runOnUiThread {
                 stateOpInFlight = false
+                refreshUndo()
                 quietBenchWatch(BENCH_QUIET_MS)
                 showMessage(err ?: okMsg, isError = err != null)
+                if (isLoad && err == null) offerUndo(okMsg)
                 panelHaptic(err == null)
             }
         }.start()
@@ -2290,8 +2302,67 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
             showMessage("Slot $quickSaveSlot is empty", isError = true)
             return
         }
-        runStateOp("Loading slot $quickSaveSlot…", "Loaded slot $quickSaveSlot") {
-            NativeInterface.loadState(name)
+        runStateOp("Loading slot $quickSaveSlot…", "Loaded slot $quickSaveSlot", isLoad = true) {
+            loadKeepingPlace(name)
+        }
+    }
+
+    /**
+     * Load a state, keeping the place it replaces for "Undo Load" -- unless
+     * memory is short: that takes about 70 MB, and being closed by Android
+     * costs more than not being able to undo.
+     */
+    private fun loadKeepingPlace(name: String): String? {
+        val mem = android.app.ActivityManager.MemoryInfo()
+        getSystemService(android.app.ActivityManager::class.java).getMemoryInfo(mem)
+        return NativeInterface.loadState(name, keepPlace = !mem.lowMemory)
+    }
+
+    private fun undoLabel(): String? = if (!emulationStarted) null else
+        when (NativeInterface.getUndoState()) {
+            1    -> "Undo Load"
+            2    -> "Redo Load"
+            else -> null
+        }
+
+    private fun refreshUndo() {
+        panelState.undo.intValue = if (emulationStarted) NativeInterface.getUndoState() else 0
+        if (panelState.undo.intValue == 0) panelState.undoOffer.value = null
+        panelState.focus.intValue =
+            panelState.focus.intValue.coerceAtMost(maxOf(0, panelState.tileCount() - 1))
+    }
+
+    private val undoOfferEnd = Runnable { panelState.undoOffer.value = null }
+
+    /** A load just went through: say so on the lower screen with an Undo
+     *  button, until the next message or [UNDO_OFFER_MS]. */
+    private fun offerUndo(text: String) {
+        if (panelState.undo.intValue == 0) return      // memory was short: nothing kept
+        panelState.undoOffer.value = text
+        panelHandler.removeCallbacks(undoOfferEnd)
+        panelHandler.postDelayed(undoOfferEnd, UNDO_OFFER_MS)
+    }
+
+    private fun executeUndoLoad() {
+        val redo = NativeInterface.getUndoState() == 2
+        runStateOp(if (redo) "Redoing load\u2026" else "Undoing load\u2026",
+                   if (redo) "Load redone" else "Load undone", isLoad = true) {
+            NativeInterface.undoLoad().also { err ->
+                /* As after any load from the panel: play from here. */
+                if (err == null) runOnUiThread {
+                    if (panelState.controllerHere.value) setPanelController(false)
+                }
+            }
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_COMPLETE) {
+            Thread {
+                NativeInterface.dropUndo()
+                runOnUiThread { refreshUndo() }
+            }.start()
         }
     }
 
@@ -2709,7 +2780,9 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
                 panelState.quickActions.value.getOrNull(i)?.let { panelActions.onQuickAction(it) }
             BottomPanelState.Screen.CONFIRM_EXIT -> panelActions.onConfirmExit(i == 0)
             BottomPanelState.Screen.PERF, BottomPanelState.Screen.COMPANION -> {}
-            else -> panelState.slots.value.getOrNull(i)?.let { panelActions.onSlot(it.number) }
+            else ->
+                if (i == panelState.slots.value.size) panelActions.onUndoLoad()
+                else panelState.slots.value.getOrNull(i)?.let { panelActions.onSlot(it.number) }
         }
     }
 
@@ -2751,6 +2824,11 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
                 QuickAction.PLAY_RECORDING -> showPlayRecordingDialog()
                 QuickAction.BENCH_SAVE     -> executeBenchSave()
             }
+        }
+
+        override fun onUndoLoad() {
+            if (panelState.screen.value == BottomPanelState.Screen.LOAD_SLOTS) onBackToHome()
+            executeUndoLoad()
         }
 
         override fun onEditQuick(editing: Boolean) {
@@ -2909,13 +2987,15 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         panelState.statusIsError.value = false
         val name = "${gameId}_slot_$number"
         Thread {
-            val err = if (isSave) saveSlotState(name) else NativeInterface.loadState(name)
+            val err = if (isSave) saveSlotState(name) else loadKeepingPlace(name)
             runOnUiThread {
+                refreshUndo()
                 panelState.busy.value = false
                 refreshPanelSlots()
                 panelHaptic(err == null)
                 if (err == null) {
                     showMessage(if (isSave) "Saved to slot $number" else "Loaded slot $number")
+                    if (!isSave) offerUndo("Loaded slot $number")
                     /* The slot shows a tick for a moment before the panel
                      * goes back, so the press visibly landed. */
                     panelState.slotDone.value = number

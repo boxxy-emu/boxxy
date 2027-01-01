@@ -172,7 +172,20 @@ object NativeInterface {
      * BLOCKS until the QEMU main loop has finished restoring — call it from a
      * background thread, never from the UI thread.
      */
-    external fun loadState(name: String): String?
+    external fun loadState(name: String, keepPlace: Boolean = false): String?
+
+    /**
+     * Back to where the game was when the last load with keepPlace replaced
+     * it, in-game saves included.  The place this leaves is kept in turn, so
+     * calling it again goes forward again.  Blocks; returns as [loadState].
+     */
+    external fun undoLoad(): String?
+
+    /** What [undoLoad] would do: 0 nothing, 1 undo a load, 2 undo the undo. */
+    external fun getUndoState(): Int
+
+    /** Forget that place, freeing about 70 MB.  Blocks. */
+    external fun dropUndo()
 
     /** Game companions: guest RAM from [addr] into the direct buffer [out] (its
      *  first [len] bytes).  False outside RAM or before the machine exists. */

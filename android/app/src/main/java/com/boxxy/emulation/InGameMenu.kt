@@ -93,6 +93,9 @@ fun InGameMenu(
     onToggleWidescreen: () -> String,
     onSaveState: () -> Unit,
     onLoadState: () -> Unit,
+    /** "Undo Load", or null when there is none to undo. */
+    undoLabel: String?,
+    onUndoLoad: () -> Unit,
     onMapControls: () -> Unit,
     onToggleRecording: () -> Unit,
     onPlayRecording: () -> Unit,
@@ -189,6 +192,7 @@ fun InGameMenu(
                 MenuSectionLabel("Save States")
                 MenuRow(label = "Save State", onClick = onSaveState)
                 MenuRow(label = "Load State", onClick = onLoadState)
+                if (undoLabel != null) MenuRow(label = undoLabel, onClick = onUndoLoad)
 
                 MenuSeparator()
                 MenuSectionLabel("Input")

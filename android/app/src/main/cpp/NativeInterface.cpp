@@ -384,12 +384,32 @@ Java_com_boxxy_NativeInterface_debugReadPhys(JNIEnv *env, jclass clazz, jlong ad
 
 /* Returns null on success, or the reason it failed. */
 JNIEXPORT jstring JNICALL
-Java_com_boxxy_NativeInterface_loadState(JNIEnv *env, jclass clazz, jstring name) {
+Java_com_boxxy_NativeInterface_loadState(JNIEnv *env, jclass clazz, jstring name,
+                                         jboolean keepPlace) {
     std::string s = jstringToString(env, name);
-    if (xemu_android_load_state(s.c_str())) {
+    if (xemu_android_load_state(s.c_str(), (bool)keepPlace)) {
         return nullptr;
     }
     return env->NewStringUTF(xemu_android_last_state_error());
+}
+
+/* Returns null on success, or the reason it failed. */
+JNIEXPORT jstring JNICALL
+Java_com_boxxy_NativeInterface_undoLoad(JNIEnv *env, jclass clazz) {
+    if (xemu_android_undo_load()) {
+        return nullptr;
+    }
+    return env->NewStringUTF(xemu_android_last_state_error());
+}
+
+JNIEXPORT jint JNICALL
+Java_com_boxxy_NativeInterface_getUndoState(JNIEnv *env, jclass clazz) {
+    return xemu_android_undo_state();
+}
+
+JNIEXPORT void JNICALL
+Java_com_boxxy_NativeInterface_dropUndo(JNIEnv *env, jclass clazz) {
+    xemu_android_undo_drop();
 }
 
 JNIEXPORT void JNICALL

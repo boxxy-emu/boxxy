@@ -6822,3 +6822,28 @@ its save, gone from the disk, loaded and played.
 Desktop runs on disk images made from the states: a restore cut off at each of
 its writes leaves the old or the new save; damaged disks (over 2,000 random
 ones) no bad memory access. `debug.xemu.savelib=0` turns it off.
+
+## DR. UNDO LOAD: 80 MS A LOAD, NOTHING WHILE PLAYING (2026-12-31)
+
+A load from a menu first keeps the place it replaces: the machine state in
+memory (70 MB), the disk as a snapshot named `boxxy-undo`. Undoing is itself
+such a load, so it can be redone. Gone when the game closes, or when Android
+asks for memory back.
+
+Halo CE slots 5 and 8, one process, in turn, 10 loads each:
+
+| | load, median | stored |
+|---|---|---|
+| without | 107 ms (104-141) | 432 KB |
+| with | 191 ms (172-199) | 716-788 KB |
+
+The state takes 60-90 ms, the disk snapshot 25-50. An undo is 136-195 ms. Halo 2
+and KOTOR: 140-184 ms an undo, 247-262 for the first load of a slot.
+Memory after 9 undos in a row: level (1850 -> 1853 MB).
+
+Deleting the replaced snapshots stalls play (50 ms for one, 169 ms for 15), so
+that waits for a pause, leaving, or the next start.
+
+**In-game saves follow.** After an undo, the newest save of each game is the one
+that was newest when the load was made (`SAVELIB_AFTER_UNDO`); the undone one
+stays in the library as an older version.

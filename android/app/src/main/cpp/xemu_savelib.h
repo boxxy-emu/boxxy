@@ -9,6 +9,7 @@ typedef enum {
     SAVELIB_BEFORE_LOAD,    /* take what the load is about to replace */
     SAVELIB_AFTER_LOAD,     /* note what came with the state */
     SAVELIB_START,          /* a normal start: put the newest saves back */
+    SAVELIB_AFTER_UNDO,     /* back to before the last load (or undo) */
 } SavelibWhen;
 
 /* The whole disk, by byte offset. */
