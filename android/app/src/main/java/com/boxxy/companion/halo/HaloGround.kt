@@ -47,11 +47,18 @@ class HaloGround(
 }
 
 /**
- * Every walkable surface of a section on a grid (several heights to a column
+ * Every walkable surface of a section, and of the explored rooms around it, on a grid (several heights to a column
  * where storeys overlap), and the [HaloGround] for where the player is.  All
  * on the map thread.
  */
-class HaloFloors(private val sec: HaloSection) {
+internal class HaloFloors(private val sec: HaloSection, around: HaloElsewhere?) {
+    /* Both as one: the section's faces, then those around it. */
+    private val v = if (around == null) sec.verts else sec.verts + around.verts
+    private val tri = if (around == null) sec.tri else
+        sec.tri + IntArray(around.corners.size) { around.corners[it] + sec.verts.size / 3 }
+    private val up = if (around == null) sec.triUp else sec.triUp + around.faceUp
+    private val tris = up.size
+    private fun material(t: Int) = if (t < sec.tris) sec.triMat[t] else HaloSection.OTHER
     private var x0 = 0f; private var y0 = 0f; private var cell = CELL
     private var w = 0; private var h = 0
     /** Column c's heights are z[first[c] until first[c + 1]]. */
@@ -64,23 +71,22 @@ class HaloFloors(private val sec: HaloSection) {
     init { rasterise() }
 
     private fun walkable(t: Int): Boolean {
-        val m = sec.triMat[t]
-        return sec.triUp[t] >= WALKABLE && m != HaloSection.WATER && m != HaloSection.INVISIBLE &&
-            sec.anyRoom(sec.triCl[t]) { !sec.boundary[it] }
+        val m = material(t)
+        return up[t] >= WALKABLE && m != HaloSection.WATER && m != HaloSection.INVISIBLE &&
+            (t >= sec.tris || sec.anyRoom(sec.triCl[t]) { !sec.boundary[it] })
     }
 
     private fun rasterise() {
-        val v = sec.verts
         var x1 = -Float.MAX_VALUE; var y1 = -Float.MAX_VALUE
         x0 = Float.MAX_VALUE; y0 = Float.MAX_VALUE
-        val faces = (0 until sec.tris).filter { walkable(it) }
+        val faces = (0 until tris).filter { walkable(it) }
         for (t in faces) for (k in 0..2) {
-            val i = sec.tri[3 * t + k] * 3
+            val i = tri[3 * t + k] * 3
             x0 = min(x0, v[i]); x1 = max(x1, v[i]); y0 = min(y0, v[i + 1]); y1 = max(y1, v[i + 1])
         }
         if (faces.isEmpty()) return
         x0 -= MARGIN; y0 -= MARGIN; x1 += MARGIN; y1 += MARGIN
-        cell = max(CELL, max(x1 - x0, y1 - y0) / (MAX_SIDE - 1))
+        cell = max(CELL, max(max(x1 - x0, y1 - y0) / (MAX_SIDE - 1), kotlin.math.sqrt((x1 - x0) * (y1 - y0) / MAX_POINTS)))
         w = ceil((x1 - x0) / cell).toInt() + 1; h = ceil((y1 - y0) / cell).toInt() + 1
         // Count each column's surfaces, then place them.
         first = IntArray(w * h + 1)
@@ -93,8 +99,7 @@ class HaloFloors(private val sec: HaloSection) {
 
     /** The grid points on face [t], or within a quarter cell of it, so narrow floors are not missed. */
     private inline fun samples(t: Int, f: (Int, Float) -> Unit) {
-        val v = sec.verts
-        val a = sec.tri[3 * t] * 3; val b = sec.tri[3 * t + 1] * 3; val c = sec.tri[3 * t + 2] * 3
+        val a = tri[3 * t] * 3; val b = tri[3 * t + 1] * 3; val c = tri[3 * t + 2] * 3
         val ax = v[a]; val ay = v[a + 1]; val bx = v[b]; val by = v[b + 1]; val cx = v[c]; val cy = v[c + 1]
         val area = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
         if (abs(area) < 1e-6f) return
@@ -173,11 +178,11 @@ class HaloFloors(private val sec: HaloSection) {
      * steep slope that had no height, or that of a floor beneath it.
      */
     fun under(pos: FloatArray): Float? {
-        val v = sec.verts; val x = pos[0]; val y = pos[1]
+        val x = pos[0]; val y = pos[1]
         var best: Float? = null
-        for (t in 0 until sec.tris) {
-            if (sec.triUp[t] <= 0 || sec.triMat[t] == HaloSection.INVISIBLE) continue
-            val a = sec.tri[3 * t] * 3; val b = sec.tri[3 * t + 1] * 3; val c = sec.tri[3 * t + 2] * 3
+        for (t in 0 until tris) {
+            if (up[t] <= 0 || material(t) == HaloSection.INVISIBLE) continue
+            val a = tri[3 * t] * 3; val b = tri[3 * t + 1] * 3; val c = tri[3 * t + 2] * 3
             val ax = v[a]; val bx = v[b]; val cx = v[c]
             if (x < min(ax, min(bx, cx)) || x > max(ax, max(bx, cx))) continue
             val ay = v[a + 1]; val by = v[b + 1]; val cy = v[c + 1]
@@ -246,9 +251,9 @@ class HaloFloors(private val sec: HaloSection) {
     private fun rise(ground: FloatArray, queue: IntArray, reached: Int): FloatArray {
         // The way up to a ceiling or another storey.
         val clear = FloatArray(w * h) { Float.MAX_VALUE }
-        for (t in 0 until sec.tris) {
-            if (abs(sec.triUp[t].toInt()) < LEVEL || sec.triMat[t] == HaloSection.INVISIBLE) continue
-            samples(t) { c, z -> val up = z - ground[c]; if (up > HaloGround.RISE && up < clear[c]) clear[c] = up }
+        for (t in 0 until tris) {
+            if (abs(up[t]) < LEVEL || material(t) == HaloSection.INVISIBLE) continue
+            samples(t) { c, z -> val over = z - ground[c]; if (over > HaloGround.RISE && over < clear[c]) clear[c] = over }
         }
         // The way to the nearest edge of the floor; then the widest near each point, less with distance.
         val wide = FloatArray(w * h)
@@ -281,8 +286,8 @@ class HaloFloors(private val sec: HaloSection) {
     }
 
     private companion object {
-        /** Grid spacing in world units (about 3 m each), and the most points a side. */
-        const val CELL = 0.5f; const val MAX_SIDE = 1024
+        /** Grid spacing in world units (about 3 m each), and the most points a side and in all. */
+        const val CELL = 0.5f; const val MAX_SIDE = 3072; const val MAX_POINTS = 1.5e6f
         const val MARGIN = 2f
         /** Face normal z x100 from which a surface counts as floor (about 50 degrees:
          *  a little over what can be walked, but not the skirting along a wall). */

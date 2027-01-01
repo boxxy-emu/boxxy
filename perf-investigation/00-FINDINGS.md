@@ -6847,3 +6847,36 @@ that waits for a pause, leaving, or the next start.
 **In-game saves follow.** After an undo, the newest save of each game is the one
 that was newest when the load was made (`SAVELIB_AFTER_UNDO`); the undone one
 stays in the library as an older version.
+
+## DS. Companion map: the level's other sections, and the ways on (2026-12-31)
+
+Halo and Halo 2 load a level in sections (BSPs) and the map drew only the
+loaded one. It now also draws what is explored of the others, at half
+strength, from a copy of each section's shape kept on disk at first visit
+(75-445 KB each; about 2.3 MB for all 13 of Two Betrayals).
+
+Worst case, all 13 sections of Two Betrayals explored (164k faces and 107k
+edges around the loaded section), on the Thor:
+
+| | loaded section only | with all the others |
+|---|---|---|
+| GPU busy, turning slowly | 18.6% | 18.6% |
+| fps | 30.5 | 30.3 |
+| map thread at a section change | 2-40 ms | 0.3-0.5 s |
+
+The work at a section change is on the map's own thread; the old picture stays
+until it is done. Ground recalculation on a change of floor is about 88 ms in
+this worst case (16 before): not optimised.
+
+Sections mostly overlap by a few percent at doorways, but The Library's four
+share about 80% of their floor: exact duplicates, and rooms whose floor is
+over 60% shown already, are dropped (106,800 faces to 50,300 with all explored).
+
+Ways out: the scenario's section switches (Halo scnr+0x39C, volumes +0x360;
+Halo 2 +304, +264). A join has one trigger per direction, usually about 7 units
+apart (34 in Cairo Station), and the direction comes from the pair. About a
+dozen, mostly in Halo 2, are one-way and have no pair.
+Every way out of the loaded section whose near side is explored is marked, in
+the waypoints' orange; the one the player came in by in faint green. Having
+been where it leads does not hide it: both games backtrack. The way in is kept
+with each save state (`companion/<game>_entry/`), and unknown for older ones.

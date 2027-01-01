@@ -5,6 +5,10 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.io.IOException
+import java.util.zip.Deflater
+import java.util.zip.DeflaterOutputStream
+import java.util.zip.Inflater
+import java.util.zip.InflaterInputStream
 
 /**
  * What the player has explored, per section, kept between play sessions: the
@@ -44,11 +48,57 @@ internal class RevealStore(private val dir: File) {
         }
     }
 
-    fun delete(key: String) { file(key).delete() }
+    /** What was explored in all of level [map]; the sections' shapes stay, they say nothing of that. */
+    fun deleteLevel(map: String) { names(map).forEach { File(dir, "$it.map").delete() } }
 
-    fun deleteAll() { dir.listFiles()?.forEach { it.delete() } }
+    fun deleteAll() { dir.listFiles { f -> f.name.endsWith(".map") }?.forEach { it.delete() } }
 
-    private fun file(key: String) = File(dir, key.replace(Regex("[^A-Za-z0-9_.-]"), "_") + ".map")
+    /** The explored sections of level [map] (as [file] names them), the last visited first. */
+    fun names(map: String): List<String> =
+        dir.listFiles { f -> f.name.startsWith(safe(map) + "_") && f.name.endsWith(".map") }
+            ?.sortedByDescending { it.lastModified() }?.map { it.name.removeSuffix(".map") } ?: emptyList()
+
+    /* The shapes of the sections visited: the game has only the loaded one's
+     * in RAM, and the map shows the others too.  Written once each. */
+    fun hasShape(key: String, sec: HaloSection): Boolean = try {
+        DataInputStream(shape(safe(key)).inputStream()).use {
+            it.readInt() == SHAPE && it.readInt() == sec.clusters && it.readInt() == sec.verts.size / 3 }
+    } catch (e: IOException) { false }
+
+    fun saveShape(key: String, sec: HaloSection) {
+        try {
+            dir.mkdirs()
+            val tmp = File(dir, safe(key) + ".shape.tmp")
+            tmp.outputStream().use { f ->
+                DataOutputStream(f).apply { writeInt(SHAPE); writeInt(sec.clusters); writeInt(sec.verts.size / 3) }
+                DataOutputStream(DeflaterOutputStream(f, Deflater(Deflater.BEST_SPEED), 1 shl 16).buffered(1 shl 16)).use { sec.write(it) }
+            }
+            if (!tmp.renameTo(shape(safe(key)))) Log.w(TAG, "$key: could not save the shape")
+        } catch (e: IOException) {
+            Log.w(TAG, "$key: could not save the shape", e)
+        }
+    }
+
+    /** By a name from [names]; null if there is none. */
+    fun loadShape(name: String): HaloSection? {
+        val f = shape(name)
+        if (!f.isFile) return null
+        return try {
+            f.inputStream().use { inp ->
+                val head = DataInputStream(inp)
+                if (head.readInt() != SHAPE) return null
+                val clusters = head.readInt(); val verts = head.readInt()
+                HaloSection.read(DataInputStream(InflaterInputStream(inp, Inflater(), 1 shl 16).buffered(1 shl 16)), name, clusters, verts)
+            }
+        } catch (e: IOException) {
+            Log.w(TAG, "$name: could not read the shape", e); null
+        }
+    }
+
+    private fun shape(name: String) = File(dir, "$name.shape")
+
+    private fun file(key: String) = File(dir, safe(key) + ".map")
+    fun safe(key: String) = key.replace(Regex("[^A-Za-z0-9_.-]"), "_")
 
     private fun writeBits(out: DataOutputStream, a: BooleanArray) {
         val b = ByteArray((a.size + 7) / 8)
@@ -65,6 +115,7 @@ internal class RevealStore(private val dir: File) {
 
     private companion object {
         const val MAGIC = 0x484D5031                  // "HMP1"
+        const val SHAPE = 0x484D5331                  // "HMS1"
         const val TAG = "halo-map"
     }
 }

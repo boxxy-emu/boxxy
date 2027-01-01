@@ -248,7 +248,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
                         quietBenchWatch(5_000L + frames * 100L)
                         if (state != null) {
                             Thread {
-                                val err = NativeInterface.loadState("${gameId}_$state")
+                                val err = loadMachine("${gameId}_$state")
                                 Log.i("xemu-android", "benchmark: load '${gameId}_$state' -> ${err ?: "ok"}")
                                 if (err == null) {
                                     Thread.sleep(1500)   /* as for a slot */
@@ -315,7 +315,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
                         val save = intent.action == ACTION_SAVE_TEST
                         Thread {
                             val t0 = android.os.SystemClock.elapsedRealtime()
-                            val err = if (save) NativeInterface.saveState(name!!)
+                            val err = if (save) saveMachine(name!!)
                                       else NativeInterface.deleteState(name!!)
                             Log.i("xemu-android", "${if (save) "savestate" else "deletestate"}: " +
                                   "'$name' -> ${err ?: "ok"} in " +
@@ -335,9 +335,9 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
                         Thread {
                             if (named != null) {
                                 /* "undo" goes back; "keep" loads as the menus do. */
-                                val err = if (named == "undo") NativeInterface.undoLoad()
+                                val err = if (named == "undo") undoMachine()
                                           else if (intent.getBooleanExtra("keep", false)) loadKeepingPlace(named)
-                                          else NativeInterface.loadState(named)
+                                          else loadMachine(named)
                                 runOnUiThread { refreshUndo() }
                                 Log.i("xemu-android", "loadstate: '$named' -> ${err ?: "ok"}")
                             } else {
@@ -516,14 +516,14 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
               "${BENCH_WINDOW_MS / 1000} s -> '$name' (#$benchCaptures)")
         runStateOp("Stutter detected \u2014 saving benchmark moment\u2026",
                    "Benchmark moment saved") {
-            NativeInterface.saveState(name)
+            saveMachine(name)
         }
         quietBenchWatch(BENCH_CAPTURE_GAP_MS)
     }
 
     private fun executeBenchSave() {
         runStateOp("Saving benchmark moment\u2026", "Benchmark moment saved") {
-            NativeInterface.saveState(benchSnapshotName(auto = false))
+            saveMachine(benchSnapshotName(auto = false))
         }
     }
 
@@ -1622,7 +1622,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
      */
     private fun saveSlotState(name: String): String? {
         val thumb = SlotThumbs.grab(surfaceView)
-        val err = NativeInterface.saveState(name)
+        val err = saveMachine(name)
         if (err == null) SlotThumbs.write(this, name, thumb)
         thumb?.recycle()
         return err
@@ -1845,7 +1845,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
 
     /** Blocking; call off the UI thread.  Records the marker only on success. */
     private fun saveResumePoint() {
-        val err = NativeInterface.saveState(QuickResume.snapshotName(gameId))
+        val err = saveMachine(QuickResume.snapshotName(gameId))
         if (err == null) {
             QuickResume.markSaved(this, gameId)
             Log.i("xemu-android", "quick resume: saved ${QuickResume.snapshotName(gameId)}")
@@ -1891,7 +1891,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
             val err: String? = if (readySince == 0L) {
                 "the emulated controller never attached"
             } else {
-                NativeInterface.loadState(name)
+                loadMachine(name)
             }
             runOnUiThread {
                 quickResumeLoading = false
@@ -2254,7 +2254,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
             android.util.Log.w("xemu-android", "loadstate: slot $slot is empty")
             return false
         }
-        val err = NativeInterface.loadState(name)
+        val err = loadMachine(name)
         if (err != null) {
             android.util.Log.e("xemu-android", "loadstate: slot $slot failed: $err")
             return false
@@ -2307,6 +2307,16 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         }
     }
 
+    /* Every save and load of this activity: the companion hears of those that worked. */
+    private fun saveMachine(name: String): String? =
+        NativeInterface.saveState(name).also { if (it == null) companion?.stateSaved(name) }
+
+    private fun loadMachine(name: String, keepPlace: Boolean = false): String? =
+        NativeInterface.loadState(name, keepPlace).also { if (it == null) companion?.stateLoaded(name) }
+
+    private fun undoMachine(): String? =
+        NativeInterface.undoLoad().also { if (it == null) companion?.loadUndone() }
+
     /**
      * Load a state, keeping the place it replaces for "Undo Load" -- unless
      * memory is short: that takes about 70 MB, and being closed by Android
@@ -2315,7 +2325,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
     private fun loadKeepingPlace(name: String): String? {
         val mem = android.app.ActivityManager.MemoryInfo()
         getSystemService(android.app.ActivityManager::class.java).getMemoryInfo(mem)
-        return NativeInterface.loadState(name, keepPlace = !mem.lowMemory)
+        return loadMachine(name, keepPlace = !mem.lowMemory)
     }
 
     private fun undoLabel(): String? = if (!emulationStarted) null else
@@ -2347,7 +2357,7 @@ class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener 
         val redo = NativeInterface.getUndoState() == 2
         runStateOp(if (redo) "Redoing load\u2026" else "Undoing load\u2026",
                    if (redo) "Load redone" else "Load undone", isLoad = true) {
-            NativeInterface.undoLoad().also { err ->
+            undoMachine().also { err ->
                 /* As after any load from the panel: play from here. */
                 if (err == null) runOnUiThread {
                     if (panelState.controllerHere.value) setPanelController(false)

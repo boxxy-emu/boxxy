@@ -60,7 +60,8 @@ import kotlin.math.sqrt
  */
 internal class Halo2Live : HaloSource {
     private var level: Halo2Level? = null
-    private var sections: List<HaloSectionRef> = emptyList()
+    override var sections: List<HaloSectionRef> = emptyList(); private set
+    override var joins: List<HaloJoin> = emptyList(); private set
     private var tags = 0L
     private var tagsAt = 0L
     private var key = 0L
@@ -142,9 +143,29 @@ internal class Halo2Live : HaloSource {
         sections = (0 until n).map { i ->
             HaloSectionRef(i, "$i", u32(list!!, i * 68 + 8), list.getInt(i * 68 + 4), entry(u32(list, i * 68 + 20)))
         }
+        joins = if (level == null) emptyList() else joins(phys(u32(e, 8)), n)
         if (key != (table shl 32 or count)) { turrets.clear(); shapes.clear(); weapons.clear(); vehicleTag = -1; wordsTag = -1 }     // other tags
         key = table shl 32 or count; tagsAt = now
         return true
+    }
+
+    /** Where sections change, as in Halo: the switches (+304, 14 bytes: trigger volume, from, to)
+     *  and the volumes (+264, 68 bytes: forward at 12, up, a corner, the size). */
+    private fun joins(scnr: Long, sections: Int): List<HaloJoin> {
+        val b = GuestRam.read(scnr + 264, 48) ?: return emptyList()
+        val volumes = b.getInt(0); val n = b.getInt(40)
+        if (n !in 1..256 || volumes !in 1..4096) return emptyList()
+        val list = GuestRam.read(phys(u32(b, 44)), n * 14) ?: return emptyList()
+        val ends = ArrayList<IntArray>(); val boxes = ArrayList<FloatArray>()
+        for (i in 0 until n) {
+            val at = list.getShort(i * 14).toInt(); val from = list.getShort(i * 14 + 2).toInt(); val to = list.getShort(i * 14 + 4).toInt()
+            if (at !in 0 until volumes || from !in 0 until sections || to !in 0 until sections || from == to) continue
+            if (level?.cutscenes?.let { from in it || to in it } == true) continue
+            val v = GuestRam.read(phys(u32(b, 4)) + at * 68 + 12, 48) ?: continue
+            ends += intArrayOf(from, to)
+            boxes += FloatArray(12) { k -> v.getFloat(4 * (if (k < 3) k + 6 else if (k < 9) k - 3 else k)) }
+        }
+        return HaloJoin.of(ends, boxes)
     }
 
     /** The latest objective given and not yet finished, in the game's language, or null. */
@@ -743,14 +764,14 @@ private class Halo2Shapes(private val b: ByteBuffer, private val base: Long) {
     }
 }
 
-private class Ints {
+internal class Ints {
     private var a = IntArray(4096); var size = 0; private set
     fun add(v: Int) { if (size == a.size) a = a.copyOf(size * 2); a[size++] = v }
     operator fun get(i: Int) = a[i]
     fun toArray(): IntArray = a.copyOf(size)
 }
 
-private class Floats {
+internal class Floats {
     private var a = FloatArray(4096); var size = 0; private set
     fun add(v: Float) { if (size == a.size) a = a.copyOf(size * 2); a[size++] = v }
     operator fun get(i: Int) = a[i]

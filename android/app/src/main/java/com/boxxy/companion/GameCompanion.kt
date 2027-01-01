@@ -38,6 +38,13 @@ interface GameCompanion {
     fun start()
     fun stop()
 
+    /** The game was saved as, or loaded from, save state [name]: what the companion itself
+     *  knows of that moment goes with it.  Not on the UI thread. */
+    fun stateSaved(name: String) {}
+    fun stateLoaded(name: String) {}
+    /** The last load was undone, or the undoing was. */
+    fun loadUndone() {}
+
     /**
      * The game's view: the whole lower screen, edge to edge.  The way to the
      * other pages is drawn over its top right corner, [corner] wide, and the
