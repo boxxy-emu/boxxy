@@ -42,7 +42,10 @@ import kotlin.random.Random
 
 /** A player profile as Halo keeps it: its name, the campaign levels finished
  *  (in the game's order) and the one played last, or -1. */
-internal data class HaloProfile(val name: String, val done: List<Boolean>, val last: Int)
+internal data class HaloProfile(val name: String, val done: List<Boolean>, val last: Int) {
+    /** The same profile with all that [o] has finished, and more. */
+    fun ahead(o: HaloProfile) = name == o.name && done != o.done && o.done.indices.all { !o.done[it] || done.getOrElse(it) { false } }
+}
 
 /**
  * The profile last seen, for the main menu: Halo itself has none loaded there

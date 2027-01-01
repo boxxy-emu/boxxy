@@ -185,7 +185,12 @@ class HaloCompanion internal constructor(private val context: Context, private v
                     profileAt = System.currentTimeMillis()
                     val p = live.profile()
                     if (p != null && p != known) {
-                        known = p; profileStore.save(p)
+                        known = p
+                        /* What is kept is shown at the next start, until the game has read
+                         * the profile itself.  An older save state's goes back in time, and
+                         * that start has the newest in-game save again: not that one. */
+                        val kept = profileStore.load()
+                        if (loadedAt == 0L || kept == null || !kept.ahead(p)) profileStore.save(p)
                         main.post { profile.value = p }
                         Log.i(TAG, "profile: ${p.done.count { it }} levels finished, last ${p.last}")
                     }
