@@ -106,7 +106,10 @@ object Updater {
         return Update(
             versionName = meta.getString("versionName"),
             versionCode = code,
-            notes = release.optString("body").trim(),
+            // Shown as plain text: without the pictures the release page has.
+            notes = release.optString("body").lines()
+                .filterNot { it.trimStart().startsWith("![") || it.trimStart().startsWith("<img") }
+                .joinToString("\n").trim(),
             apkName = apkName,
             apkUrl = assets[apkName] ?: return null,
             sha256 = meta.getString("sha256").lowercase(),
